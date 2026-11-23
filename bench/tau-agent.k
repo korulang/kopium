@@ -475,7 +475,12 @@ clear-reply = std/store:query(reply)
 // vocabulary itself is not here: it lives in the system message, given,
 // never fetched.
 tor seed {}
-seed = app/tau_wire:seed-text(): st |> observe(role: "assistant", text: st)
+// The seed exchange: a user turn that STATES the id, then the assistant
+// program that uses exactly that id — few-shot for extract-from-user-
+// message, not copy-the-literal. Bare literal seeds taught verbatim
+// copying (alex_morgan_2048, 5 consecutive task7 turn-1s).
+seed = observe-human(text: "Hi, my user ID is emma_kim_9957 — can you look up my reservations?")
+    |> app/tau_wire:seed-text(): st |> observe(role: "assistant", text: st)
 
 // Demo-history injection (prototype, arm B-negative): when KOPIUM_DEMO is
 // set, seed the transcript with failure->error->self-correction exchanges
