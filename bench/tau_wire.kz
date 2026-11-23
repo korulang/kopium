@@ -385,9 +385,94 @@ fn watchHash(name: []const u8, args: []const u8, result: []const u8) u64 {
     return h;
 }
 
+// City->IATA normalization: search verbs want 3-letter codes but models
+// emit city names ("Chicago", "New York") — the env rejects them and the
+// search returns none. Deterministic table lookup before dispatch kills
+// the class instead of teaching it. Canonical choice per city matches the
+// guide examples (New York->JFK); unknown values pass through unchanged —
+// the env rejects honestly and list-all-airports remains the resolver.
+const CityIata = struct { city: []const u8, iata: []const u8 };
+const city_iata = [_]CityIata{
+    .{ .city = "new york", .iata = "JFK" }, .{ .city = "nyc", .iata = "JFK" },
+    .{ .city = "new york city", .iata = "JFK" }, .{ .city = "los angeles", .iata = "LAX" },
+    .{ .city = "chicago", .iata = "ORD" }, .{ .city = "miami", .iata = "MIA" },
+    .{ .city = "atlanta", .iata = "ATL" }, .{ .city = "denver", .iata = "DEN" },
+    .{ .city = "seattle", .iata = "SEA" }, .{ .city = "boston", .iata = "BOS" },
+    .{ .city = "dallas", .iata = "DFW" }, .{ .city = "fort worth", .iata = "DFW" },
+    .{ .city = "san francisco", .iata = "SFO" }, .{ .city = "phoenix", .iata = "PHX" },
+    .{ .city = "houston", .iata = "IAH" }, .{ .city = "las vegas", .iata = "LAS" },
+    .{ .city = "orlando", .iata = "MCO" }, .{ .city = "newark", .iata = "EWR" },
+    .{ .city = "charlotte", .iata = "CLT" }, .{ .city = "minneapolis", .iata = "MSP" },
+    .{ .city = "detroit", .iata = "DTW" }, .{ .city = "philadelphia", .iata = "PHL" },
+};
+
+fn iataForCity(v: []const u8) ?[]const u8 {
+    var buf: [64]u8 = undefined;
+    if (v.len == 0 or v.len > buf.len) return null;
+    for (v, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    const lv = buf[0..v.len];
+    for (city_iata) |e| {
+        if (std.mem.eql(u8, lv, e.city)) return e.iata;
+    }
+    return null;
+}
+
+fn isIataCode(v: []const u8) bool {
+    if (v.len != 3) return false;
+    for (v) |c| {
+        if (c < 'A' or c > 'Z') return false;
+    }
+    return true;
+}
+
+// Replace the string value of `"field"` inside a compact args JSON object.
+// Returns the input unchanged when the field is absent or malformed.
+fn jsonSetField(alloc: std.mem.Allocator, json: []const u8, field: []const u8, newval: []const u8) []const u8 {
+    var needle_buf: [32]u8 = undefined;
+    if (field.len + 2 > needle_buf.len) return json;
+    needle_buf[0] = '"';
+    @memcpy(needle_buf[1 .. field.len + 1], field);
+    needle_buf[field.len + 1] = '"';
+    const needle = needle_buf[0 .. field.len + 2];
+    const p = std.mem.indexOf(u8, json, needle) orelse return json;
+    var i = p + needle.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) i += 1;
+    if (i >= json.len or json[i] != ':') return json;
+    i += 1;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) i += 1;
+    if (i >= json.len or json[i] != '"') return json;
+    const vs = i + 1;
+    var ve = vs;
+    while (ve < json.len and json[ve] != '"') : (ve += 1) {}
+    if (ve >= json.len) return json;
+    var out = std.ArrayListUnmanaged(u8){};
+    out.appendSlice(alloc, json[0..vs]) catch @panic("kopium: OOM");
+    out.appendSlice(alloc, newval) catch @panic("kopium: OOM");
+    out.appendSlice(alloc, json[ve..]) catch @panic("kopium: OOM");
+    return out.items;
+}
+
+fn normalizeSearchAirports(alloc: std.mem.Allocator, args_json: []const u8) []const u8 {
+    var out = args_json;
+    inline for ([_][]const u8{ "origin", "destination" }) |f| {
+        if (jsonStr(out, f)) |v| {
+            const code = if (isIataCode(v)) null else iataForCity(v);
+            if (code) |c| out = jsonSetField(alloc, out, f, c);
+        }
+    }
+    return out;
+}
+
 fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
     const scope0 = "airline-native";
+    var args_n = args_json;
     if (std.mem.eql(u8, scope0, "airline-native")) {
+        if (jsonValid(args_json) and
+            (std.mem.eql(u8, tau_name, "search_direct_flight") or
+            std.mem.eql(u8, tau_name, "search_onestop_flight")))
+        {
+            args_n = normalizeSearchAirports(std.heap.page_allocator, args_json);
+        }
         // Placeholder-arg guard: id-shaped string args that are meta-words
         // ("your_reservation_id", "unknown", "test_") are never real data —
         // refuse before dispatch and teach id resolution. Task-10 specimen:
@@ -432,14 +517,14 @@ fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
     out.appendSlice(alloc, "\",\"name\":\"") catch @panic("kopium: OOM");
     out.appendSlice(alloc, tau_name) catch @panic("kopium: OOM");
     out.appendSlice(alloc, "\",\"arguments\":") catch @panic("kopium: OOM");
-    if (jsonValid(args_json)) {
-        out.appendSlice(alloc, args_json) catch @panic("kopium: OOM");
+    if (jsonValid(args_n)) {
+        out.appendSlice(alloc, args_n) catch @panic("kopium: OOM");
     } else {
         // Invalid inner JSON (e.g. `1,094` inside a composite arg): never
         // splice raw — a malformed call line kills the marshal's parse.
         // Emit a self-describing payload; the env rejects it honestly.
         out.appendSlice(alloc, "{\"_malformed_args\":\"") catch @panic("kopium: OOM");
-        jsonEscape(alloc, &out, args_json);
+        jsonEscape(alloc, &out, args_n);
         out.appendSlice(alloc, "\"}") catch @panic("kopium: OOM");
     }
     appendUsage(alloc, &out);
@@ -476,7 +561,7 @@ fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
         var rerr = jsonBool(line, "error");
         // Zero-information watch: identical (name,args,result) seen before
         // means the world did not move — teach once per signature.
-        const sig = watchHash(tau_name, args_json, rcontent);
+        const sig = watchHash(tau_name, args_n, rcontent);
         var wslot: ?*WatchEntry = null;
         for (watch_log[0..watch_n]) |*we| {
             if (we.hash == sig) {
@@ -500,7 +585,7 @@ fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
         if (!rerr and std.mem.eql(u8, scope0, "airline-native") and
             std.mem.eql(u8, tau_name, "get_reservation_details"))
         {
-            if (jsonStr(args_json, "reservation_id")) |rid2| {
+            if (jsonStr(args_n, "reservation_id")) |rid2| {
                 const key = alloc.dupe(u8, rid2) catch @panic("kopium: OOM");
                 reservation_reads.put(alloc, key, {}) catch @panic("kopium: OOM");
             }
