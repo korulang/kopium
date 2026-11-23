@@ -89,3 +89,12 @@ Pointers (mechanics live there, not here): `PROPOSAL-context-assembly.md`
 (the build), `n-grams/rd.md` (the lab notebook), `~/src/zlow/DESIGN.md`
 (the orchestration altitude), `n-grams/fable-pack/output-2/` (the
 code-level ground truth).
+
+Bound-arg conversion, measured (2026-11-23): the offload thesis holds
+for arg VALUES too — 25.3% of string args are bound-only literals
+(values in prior results, absent from user text) that rN.list[i].field
+paths already express on the wire. Global prompt preference converted
+inconsistently (~30-50% at qwen2.5-coder:14b); per-verb guide rows naming
+the path spelling are the reinforcement layer that makes adoption
+reliable. Policy text is necessary but not sufficient — the enumerable
+surface needs per-site teaching, same shape as the guide table itself.
