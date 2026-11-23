@@ -22,7 +22,7 @@ import std/guides
 // FIELD TRUTH — what each verb takes and what its payload carries.
 // ============================================================================
 
-std/guides:add(say) { The voice channel — the only text the user hears. Always "quoted"; {{ x.f }} splices a field of the record bound to x, and {{ x.f.g }} reaches into a nested record. A bare word or id is a scalar — splice it as {{ x }}, never {{ x.f }}. say returns nothing: chain the next call with a bare "|>" or start it on a new line; never an outcome arm after say. }
+std/guides:add(say) { The voice channel — the only text the user hears. Terminal shape matters: a refusal states the policy outcome flatly — no "however", no conditions that reopen it, no question inviting retry on the same ask; a confirmation states what was done, no hedging. A say that ends the exchange is judged on its final shape. Always "quoted"; {{ x.f }} splices a field of the record bound to x, and {{ x.f.g }} reaches into a nested record. A bare word or id is a scalar — splice it as {{ x }}, never {{ x.f }}. say returns nothing: chain the next call with a bare "|>" or start it on a new line; never an outcome arm after say. }
 
 std/guides:add(get-user-details) { Takes user_id — the id the user states in their message, never an example or placeholder. The profile returns a user-known handle whose content is JSON: user_id, name, email, dob, address, membership (regular|silver|gold), reservations (list of reservation ids), saved_passengers, and payment_methods as an OBJECT keyed by payment id. The payment ids are the KEYS of payment_methods — there is no top-level list. Wire templates lift ONE level only: render a nested object whole, never a deeper path. }
 
