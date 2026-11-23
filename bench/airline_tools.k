@@ -102,7 +102,7 @@ proc calculate|zig {
 
 [
 - doc
-Cancel the whole reservation. Cancellation preconditions — the API does NOT check them: cancel only if the booking is within 24h, the airline cancelled the flight, it is business cabin, or travel insurance covers the reason; if any segment already flew, transfer-to-human-agents instead. Obtain the cancellation reason and explicit user confirmation before calling.
+Cancel the whole reservation. Cancellation preconditions — the API does NOT check them: cancel only if the booking is within 24h, the airline cancelled the flight, it is business cabin, or travel insurance covers the reason; if any segment already flew, transfer-to-human-agents instead. Obtain the cancellation reason and explicit user confirmation before calling. Then call cancel-reservation with the reservation HANDLE the get-reservation-details arm bound (rN) — never the reservation_id string; a literal is a wire refusal.
 ]
 pub tor cancel-reservation { reservation_id: string }
 | ok string
