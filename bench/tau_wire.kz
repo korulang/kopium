@@ -353,7 +353,7 @@ fn sayIO(text: []const u8) []const u8 {
     // the say channel itself: the emitted text is the teaching notice, so
     // the turn completes AND the model sees its say was refused.
     const emit_text = if (claim_refused)
-        "[claim-watch] say refused — it claimed completion but no mutating call succeeded this session; dispatch the mutation first or rephrase without claiming it"
+        "Error: say refused — it claimed completion but no mutating call succeeded this session; dispatch the mutation first or rephrase without claiming it"
     else
         text;
     var out = std.ArrayListUnmanaged(u8){};
