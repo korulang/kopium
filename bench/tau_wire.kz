@@ -338,6 +338,15 @@ fn sayIO(text: []const u8) []const u8 {
     out.appendSlice(alloc, "{\"kind\":\"say\",\"text\":\"") catch @panic("kopium: OOM");
     jsonEscape(alloc, &out, text);
     out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
+    if (!mutations_dispatched) {
+        const low = std.ascii.allocLowerString(alloc, text) catch @panic("kopium: OOM");
+        for (claim_phrases) |cp| {
+            if (std.mem.indexOf(u8, low, cp) != null) {
+                out.appendSlice(alloc, ",\"claim_unverified\":true") catch @panic("kopium: OOM");
+                break;
+            }
+        }
+    }
     appendUsage(alloc, &out);
     out.appendSlice(alloc, "}") catch @panic("kopium: OOM");
     writeOut(out.items);
@@ -362,6 +371,12 @@ const CallResult = struct { content: []const u8, err: bool };
 // branch with teaching instead of executing. Airline scope only; the
 // read-set is this process's session memory.
 var reservation_reads = std.StringHashMapUnmanaged(void){};
+// Claim-vs-dispatch watch: mutating verbs dispatched this session. A say
+// claiming completion with none dispatched is the task7 hallucination
+// mode — flagged in the emitted say JSON for receipts measurement.
+var mutations_dispatched = false;
+const mutation_verbs = [_][]const u8{ "cancel_reservation", "book_reservation", "update_reservation_baggages", "update_reservation_flights", "update_reservation_passengers", "update_user_profile" };
+const claim_phrases = [_][]const u8{ "i have cancelled", "has been cancelled", "cancelled for you", "cancelled your", "i have booked", "has been booked", "booked for you", "booked your", "i have updated", "has been updated", "updated for you", "i have processed", "has been processed", "processed for you", "all set", "consider it done", "sorted for you" };
 
 // WMFX v1 — zero-information transition watch. A repeated call with
 // identical args returning an identical result means the world did not
@@ -467,6 +482,9 @@ fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
     const scope0 = "airline-native";
     var args_n = args_json;
     if (std.mem.eql(u8, scope0, "airline-native")) {
+        for (mutation_verbs) |mv| {
+            if (std.mem.eql(u8, tau_name, mv)) mutations_dispatched = true;
+        }
         if (jsonValid(args_json) and
             (std.mem.eql(u8, tau_name, "search_direct_flight") or
             std.mem.eql(u8, tau_name, "search_onestop_flight")))
