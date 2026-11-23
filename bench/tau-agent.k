@@ -479,7 +479,9 @@ tor seed {}
 // program that uses exactly that id — few-shot for extract-from-user-
 // message, not copy-the-literal. Bare literal seeds taught verbatim
 // copying (alex_morgan_2048, 5 consecutive task7 turn-1s).
-seed = observe-human(text: "Hi, my user ID is emma_kim_9957 — can you look up my reservations?")
+seed = observe-human(text: "Hi, I need to cancel my flights XEHM4B and 59XX6W.")
+    |> observe(role: "assistant", text: "say(text: \"I\'d be happy to help — could you share your user ID so I can pull up those reservations?\")")
+    |> observe-human(text: "Sure — my user ID is emma_kim_9957.")
     |> app/tau_wire:seed-text(): st |> observe(role: "assistant", text: st)
 
 // Demo-history injection (prototype, arm B-negative): when KOPIUM_DEMO is
