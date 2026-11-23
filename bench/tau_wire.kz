@@ -377,7 +377,7 @@ var reservation_reads = std.StringHashMapUnmanaged(void){};
 // mode — flagged in the emitted say JSON for receipts measurement.
 var mutations_dispatched = false;
 const mutation_verbs = [_][]const u8{ "cancel_reservation", "book_reservation", "update_reservation_baggages", "update_reservation_flights", "update_reservation_passengers", "update_user_profile" };
-const claim_phrases = [_][]const u8{ "i have cancelled", "has been cancelled", "cancelled for you", "cancelled your", "i have booked", "has been booked", "booked for you", "booked your", "i have updated", "has been updated", "updated for you", "i have processed", "has been processed", "processed for you", "all set", "consider it done", "sorted for you" };
+const claim_phrases = [_][]const u8{ "been cancelled", "cancelled for you", "cancelled your", "been booked", "booked for you", "booked your", "been updated", "updated for you", "been processed", "processed for you", "i have cancelled", "i have booked", "i have updated", "i have processed", "all set", "consider it done", "sorted for you" };
 
 // WMFX v1 — zero-information transition watch. A repeated call with
 // identical args returning an identical result means the world did not
