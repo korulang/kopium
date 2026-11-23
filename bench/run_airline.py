@@ -125,6 +125,10 @@ def main() -> None:
     )
     res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
 
+    receipt["reward"] = res.reward_info.reward
+    receipt["db_check"] = str(res.reward_info.db_check)
+    (run_dir / "receipt.json").write_text(json.dumps(receipt, indent=1))
+
     print("=" * 60)
     print(f"reward     : {res.reward_info.reward}")
     print(f"db_check   : {res.reward_info.db_check}")
