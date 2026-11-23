@@ -334,20 +334,25 @@ fn sayIO(text: []const u8) []const u8 {
     n_say += 1;
     outstanding_user += 1;
     const alloc = std.heap.page_allocator;
-    var out = std.ArrayListUnmanaged(u8){};
-    out.appendSlice(alloc, "{\"kind\":\"say\",\"text\":\"") catch @panic("kopium: OOM");
-    jsonEscape(alloc, &out, text);
-    out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
+    // Refuse-the-say: a completion claim with no successful mutation this
+    // session never reaches the user — the say line is withheld and the
+    // model gets the claim-watch teaching via the observer channel instead.
+    var claim_refused = false;
     if (!mutations_dispatched) {
         const low = std.ascii.allocLowerString(alloc, text) catch @panic("kopium: OOM");
         for (claim_phrases) |cp| {
             if (std.mem.indexOf(u8, low, cp) != null) {
-                out.appendSlice(alloc, ",\"claim_unverified\":true") catch @panic("kopium: OOM");
-                noteIO("[claim-watch] say claims completion but no mutating call succeeded this session — dispatch the mutation first or rephrase");
+                claim_refused = true;
+                noteIO("[claim-watch] say REFUSED: it claims completion but no mutating call succeeded this session — dispatch the mutation first or rephrase without claiming it");
                 break;
             }
         }
     }
+    if (claim_refused) return text;
+    var out = std.ArrayListUnmanaged(u8){};
+    out.appendSlice(alloc, "{\"kind\":\"say\",\"text\":\"") catch @panic("kopium: OOM");
+    jsonEscape(alloc, &out, text);
+    out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
     appendUsage(alloc, &out);
     out.appendSlice(alloc, "}") catch @panic("kopium: OOM");
     writeOut(out.items);
