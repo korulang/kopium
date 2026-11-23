@@ -343,6 +343,7 @@ fn sayIO(text: []const u8) []const u8 {
         for (claim_phrases) |cp| {
             if (std.mem.indexOf(u8, low, cp) != null) {
                 out.appendSlice(alloc, ",\"claim_unverified\":true") catch @panic("kopium: OOM");
+                noteIO("[claim-watch] say claims completion but no mutating call succeeded this session — dispatch the mutation first or rephrase");
                 break;
             }
         }
@@ -482,9 +483,6 @@ fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
     const scope0 = "airline-native";
     var args_n = args_json;
     if (std.mem.eql(u8, scope0, "airline-native")) {
-        for (mutation_verbs) |mv| {
-            if (std.mem.eql(u8, tau_name, mv)) mutations_dispatched = true;
-        }
         if (jsonValid(args_json) and
             (std.mem.eql(u8, tau_name, "search_direct_flight") or
             std.mem.eql(u8, tau_name, "search_onestop_flight")))
@@ -599,6 +597,11 @@ fn callIO(tau_name: []const u8, args_json: []const u8) CallResult {
         } else if (watch_n < watch_log.len) {
             watch_log[watch_n] = .{ .hash = sig, .fired = false };
             watch_n += 1;
+        }
+        if (!rerr and std.mem.eql(u8, scope0, "airline-native")) {
+            for (mutation_verbs) |mv| {
+                if (std.mem.eql(u8, tau_name, mv)) mutations_dispatched = true;
+            }
         }
         if (!rerr and std.mem.eql(u8, scope0, "airline-native") and
             std.mem.eql(u8, tau_name, "get_reservation_details"))
