@@ -1098,7 +1098,7 @@ fn verbDifficulty(name: []const u8) u8 {
     const scope = "airline-native";
     if (std.mem.eql(u8, scope, "db"))
         return "open-db(path: \"data.db\") | db c |>\nrows(conn: c, sql: \"SELECT name FROM sqlite_master\") | row s |>\ncol-text(stmt: s, index: 0) | ok t |>\nsay(text: \"first table: {{ t }}\")";
-    return "get-user-details(user_id: \"example_user_0\") | found u |>\nget-reservation-details(reservation_id: r1.reservations[0]) | found r |>\nsay(text: \"Your reservation {{ r.reservation_id }} is confirmed — want its flight details?\")";
+    return "get-user-details(user_id: \"alex_morgan_2048\") | found u |>\nget-reservation-details(reservation_id: r1.reservations[0]) | found r |>\nsay(text: \"Your reservation {{ r.reservation_id }} is confirmed — want its flight details?\")";
 }
 
 // The chat-completions endpoint — KOPIUM_API_URL overrides it so a
