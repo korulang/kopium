@@ -214,8 +214,7 @@ ask = std/store:query(transcript)
         |> app/tau_wire:pick-model(afford: an, fallback: model): pm
         |> std/store:query(domain_policy)
         ! query dp |> std/fmt:fmt.blk {
-{{ g:s }}{{ an:s }}
-
+{{ g:s }}
 {{ dp:S }}
             }: sysg |> headless/wire:msg(role: "system", content: sysg): sysmsg
             |> app/tau_wire:body(model: pm, max_tokens, temperature, syshead: sysmsg, history: h): req
@@ -393,6 +392,14 @@ domain reference — {{ key:s }}:
     | skipped |> _
     | failed e |> _
 
+// The live-state footer — what you hold and what is callable now,
+// rendered by the bridge and observed as the loop's own message after
+// every act. Dynamic state belongs in the stream where it changes, not
+// in the system message where it busts the prompt-prefix cache and
+// contradicts the static vocabulary.
+tor afford-footer { br: *std/bridge:Bridge<session> }
+afford-footer = afford-note(br): an |> observe(role: "user", text: an)
+
 tor analyze-transitions { br: *std/bridge:Bridge<session> }
 analyze-transitions = std/bridge:transitions(br): keys |> for(0..keys.len)
     ! each i |> consider-key(key: keys[i])
@@ -413,15 +420,15 @@ drive = app/tau_wire:channel()
         }: raw
             |> std/io:eprint.ln("  wire> {{ raw:s }}")
             |> app/tau_wire:write-response(text: raw)
-            | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
-            | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
-            | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
+            | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
+            | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
+            | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
 | toolcall |> app/tau_wire:tooltake()
     | programs raw |> std/io:eprint.ln("  wire> {{ raw:s }}")
         |> app/tau_wire:write-response(text: raw)
-        | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
-        | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
-        | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
+        | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
+        | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
+        | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
     | none |> no-program()
 
 // Zero bytes reached the wire — not a refused program, a silent turn.

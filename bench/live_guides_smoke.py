@@ -190,8 +190,9 @@ def survey(receipt_dir: Path) -> dict:
     # written after the injection landed.
     reached_model: list[dict] = []
     for p in sorted(receipt_dir.glob("call_*.json")):
-        body = json.loads(p.read_text())
-        blob = json.dumps(body)
+        # raw file text, not a re-encode: json.dumps would escape the
+        # framing's em-dash to \u2014 and the scan would never match
+        blob = p.read_text()
         for key in keys:
             if key != "?" and f"domain reference — {key}:" in blob:
                 reached_model.append({"request": p.name, "key": key})

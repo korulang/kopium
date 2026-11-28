@@ -36,3 +36,12 @@ receipt_call, text — makes the loop's decisions auditable against
 `call_NNN.json` instead of inferred. Transparency is the oracle for
 judging whether the redesign is smart; a mechanism you cannot audit is
 a mechanism you cannot tune.
+
+**Dynamic state rides the stream, never the system message.** The system
+prompt is static by construction — grammar, vocabulary, policy — so the
+prompt-prefix cache never busts; anything that changes per turn (held
+handles, callable-now) is observed as the loop's own message where it
+changed. Measured 2026-11-28 (localsmoke 20261128T013859Z): messages[0]
+byte-identical across all five calls of a session, one sha, 14,186 chars
+flat — before the move, every call re-rendered the afford block into
+system and the hash churned every turn.
