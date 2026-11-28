@@ -25,7 +25,7 @@ Writes receipts (call_*.json request bodies, callsteps_*.jsonl records,
 resp_*.txt model replies) under --receipt-dir (default
 bench/results/localsmoke/<stamp>/receipts) and prints the guide evidence:
 
-  - guide fires per call_step (`fired_guides`)
+  - loop injections per receipt (`guide_NNN.json`)
   - guide text sightings in the model-visible channel (subsequent request
     bodies) and in the observed tool-result text fed back
   - once-per-session silence check (same key never fired twice)
@@ -159,46 +159,46 @@ def drive(agent: Agent, env, turns: list[str], max_steps: int) -> list[dict]:
 
 
 def survey(receipt_dir: Path) -> dict:
-    """Read back what the gate recorded and what the model then saw."""
-    fired: dict[str, list[int]] = {}
-    guide_texts: dict[str, str] = {}
-    sightings: list[dict] = []
+    """Read back what the loop injected and what the model then saw.
+
+    The redesign's evidence shape: the loop owns injection, so the loop
+    writes the receipt — one guide_NNN.json per injection, keyed by the
+    transition that triggered it, stamped with the receipt_call it landed
+    after. Dedup evidence is negative: a key injected once must never
+    inject again. Model visibility is positive: the injected text lands
+    in the transcript as a `domain reference — <key>:` user message and
+    must appear verbatim in every later request body.
+    """
+    injections: list[dict] = []
+    keys: dict[str, list[int]] = {}
     duplicate_keys: list[str] = []
 
-    for p in sorted(receipt_dir.glob("callsteps_*.jsonl")):
-        for line in p.read_text().splitlines():
-            rec = json.loads(line)
-            keys = rec.get("fired_guides") or []
-            for k in keys:
-                if k in fired:
-                    duplicate_keys.append(k)
-                fired.setdefault(k, []).append(rec.get("seq"))
-            sid = rec.get("seq")
-            # the guide text the gate rendered for this dispatch
-            report = rec.get("report") or rec.get("trace") or ""
-            for m in re.finditer(r"guide ([^:]+): ", report):
-                guide_texts[m.group(1)] = True
-            if keys:
-                sightings.append({
-                    "seq": sid, "verb": rec.get("verb"),
-                    "branch": rec.get("branch"), "origin": rec.get("origin"),
-                    "fired_guides": keys, "file": p.name,
-                })
+    for p in sorted(receipt_dir.glob("guide_*.json")):
+        rec = json.loads(p.read_text())
+        injections.append({
+            "file": p.name, "key": rec.get("key"),
+            "receipt_call": rec.get("receipt_call"),
+            "text_head": (rec.get("text") or "")[:120],
+        })
+        k = rec.get("key") or "?"
+        if k in keys:
+            duplicate_keys.append(k)
+        keys.setdefault(k, []).append(rec.get("receipt_call"))
 
-    # Model-visible channel: every later request body embeds the observed
-    # transcript. A guide that reached the model appears verbatim here.
+    # Model-visible channel: the injection is a user message framed
+    # `domain reference — <key>:` — it must show up in request bodies
+    # written after the injection landed.
     reached_model: list[dict] = []
     for p in sorted(receipt_dir.glob("call_*.json")):
         body = json.loads(p.read_text())
         blob = json.dumps(body)
-        hits = sorted(set(re.findall(r"guide ([a-z*][^:\\\\]*?) \\?: ", blob)))
-        plain = sorted(set(re.findall(r"guide ([a-z*\-][\w>*\\-]*): ", blob)))
-        for key in plain:
-            reached_model.append({"request": p.name, "key": key})
+        for key in keys:
+            if key != "?" and f"domain reference — {key}:" in blob:
+                reached_model.append({"request": p.name, "key": key})
+
     return {
-        "fired_guides": {k: v for k, v in sorted(fired.items())},
-        "sightings": sightings,
-        "guide_texts_in_report": sorted(guide_texts),
+        "injections": injections,
+        "injected_keys": {k: v for k, v in sorted(keys.items())},
         "reached_model_channel": reached_model,
         "once_per_session_violations": duplicate_keys,
     }
@@ -266,14 +266,13 @@ def main() -> int:
 
     print()
     print("=" * 60)
-    print(f"fired_guides keys : {sorted(report['fired_guides'])}")
-    print(f"fires per key     : {report['fired_guides']}")
+    print(f"injected keys     : {sorted(report['injected_keys'])}")
+    print(f"injections        : {len(report['injections'])} total — " + str([(i['key'], i['receipt_call']) for i in report['injections']]))
     print(f"reached model     : {sorted({r['key'] for r in report['reached_model_channel']})}")
-    print(f"report texts      : {report['guide_texts_in_report']}")
     print(f"once-per-session  : {'VIOLATION ' + str(report['once_per_session_violations']) if report['once_per_session_violations'] else 'clean'}")
     print(f"summary           : {receipt_dir.parent / 'summary.json'}")
-    ok = bool(report["fired_guides"])
-    print(f"VERDICT: {'guides FIRED' if ok else 'NO GUIDES FIRED'}")
+    ok = bool(report["injected_keys"]) and not report["once_per_session_violations"]
+    print(f"VERDICT: {'loop INJECTED' if ok else 'NO INJECTIONS'}")
     return 0 if ok else 2
 
 

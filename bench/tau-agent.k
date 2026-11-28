@@ -22,6 +22,8 @@ import std/fmt
 import std/env
 import std/store
 import std/string
+import std/string-map
+import std/guides
 import std/bridge
 import std/interpreter
 import app/native_protocol
@@ -45,6 +47,13 @@ std/store:new(reply, capacity: 2) { *std/string:String<instance!> }
 // contract's authority, not a user message mid-history. Empty when no
 // init has arrived.
 std/store:new(domain_policy, capacity: 2) { *std/string:String<instance!> }
+
+// The injected-guide ledger — session-lived, owned by THIS loop: a
+// transition key enters it when its teaching lands in the transcript, and
+// only then. Dedup against anything else (a runtime ledger, a firing
+// count) is dedup against the wrong truth. The map dupe-and-owns its
+// keys, so nothing here aliases the run arena the keys drained out of.
+std/store:new(guide_seen, capacity: 2) { *std/string-map:Map_string_i64<map!> }
 
 
 
@@ -207,8 +216,6 @@ ask = std/store:query(transcript)
         ! query dp |> std/fmt:fmt.blk {
 {{ g:s }}{{ an:s }}
 
-REPLY LANES — invocations act; say(text: "...") reaches the user; note(text: "...") thinks for the observer; bare prose binds as residue and reaches nobody — reasoning only, never the answer.
-
 {{ dp:S }}
             }: sysg |> headless/wire:msg(role: "system", content: sysg): sysmsg
             |> app/tau_wire:body(model: pm, max_tokens, temperature, syshead: sysmsg, history: h): req
@@ -230,15 +237,6 @@ tor observe-human { text: string<*> }
 observe-human = std/fmt:fmt.blk {
         user: {{ text:s }}
     }: m |> observe(role: "user", text: m)
-
-// Say is the assistant's utterance, not the wire that carried it. Drain the
-// turn's emitted say text into history as the assistant message so the model
-// reasons over what it actually told the user.
-tor observe-says {}
-observe-says = app/tau_wire:emitted-says()
-    | empty |> _
-    | wire s |> app/tau_wire:say-form(text: s): sf
-        |> observe(role: "assistant", text: sf)
 
 // No-op watch teaching is a tool-channel signal, not payload text — drain it
 // as its own user message so the model cannot miss that a repeat changed
@@ -262,7 +260,7 @@ observe-notes = app/tau_wire:emitted-notes()
 tor run-capped { br: *std/bridge:Bridge<session>, source: string<*> }
 | result { value: @import("root").koru_std.koru_interpreter.Value, used: u64, handles: u32, bound: string, trace: string }
 | defined string
-| unhandled-branch { branch: string, payload: string, handles: string, guides: string }
+| unhandled-branch { branch: string, payload: string, handles: string }
 | exhausted { used: u64, last_event: string, handles: u32 }
 | parse-error { message: string, line: u32, column: u32 }
 | residue { report: string, observer: bool, bound: string, text: string }
@@ -287,20 +285,20 @@ run-capped = app/tau_wire:item-cap(source, max: 128)
         | unknown-error u => dispatch-error { event_name: "", u.message, trace: "" }
     | defined d => defined d
     | partial p => partial { p.ran, p.total, p.used, p.handles, p.report, p.wire_failures }
-    | unhandled-branch ub => unhandled-branch { ub.branch, ub.payload, ub.handles, ub.guides }
+    | unhandled-branch ub => unhandled-branch { ub.branch, ub.payload, ub.handles }
     | residue r => residue { r.report, r.observer, r.bound, r.text }
 | over _ => exhausted { used: 0, last_event: "turn item cap exceeded", handles: 0 }
 
 tor act { br: *std/bridge:Bridge<session>, source: string<*> }
 act = observe(role: "assistant", text: source) |> run-capped(br, source)
 | result r |> app/tau_wire:result-verdict(r.bound)
-    | empty |> observe-says() |> observe-watch() |> observe-notes()
+    | empty |> observe-watch() |> observe-notes()
         |> app/tau_wire:count-out(kind: "result")
     | real |> std/interpreter:value.stringify(r.value): v
         |> std/fmt:fmt.blk {
             {{ r.trace:s }}result: {{ v:s }} bound: {{ r.bound:s }}
         }: m |> observe(role: "user", text: m)
-        |> observe-says() |> observe-watch() |> observe-notes()
+        |> observe-watch() |> observe-notes()
         |> app/tau_wire:count-out(kind: "result")
 | defined d |> std/fmt:fmt.blk {
         defined: {{ d:s }}
@@ -309,7 +307,6 @@ act = observe(role: "assistant", text: source) |> run-capped(br, source)
 | partial p |> app/tau_wire:dispatch-hint(text: p.report): dhint
     |> std/fmt:fmt.blk { {{ p.report:s }}{{ dhint:s }} }: pm
     |> observe(role: "user", text: pm)
-    |> observe-says()
     |> observe-watch()
     |> observe-notes()
     |> app/tau_wire:count-residue(text: p.report)
@@ -318,9 +315,8 @@ act = observe(role: "assistant", text: source) |> run-capped(br, source)
     | dirty |> app/tau_wire:count-rejection(kind: "partial")
 | unhandled-branch ub |> std/fmt:fmt.blk {
         unhandled-branch: {{ ub.branch:s }} — {{ ub.payload:s }} (held {{ ub.handles:s }}). An arm word must be a branch name — `ok` binds an ordinary result, a named branch binds under its own name; no other arm word matches.
-{{ ub.guides:s }}    }: m
+    }: m
     |> observe(role: "user", text: m)
-    |> observe-says()
     |> observe-watch()
     |> observe-notes()
     |> app/tau_wire:arm-word(ub.branch)
@@ -331,7 +327,6 @@ act = observe(role: "assistant", text: source) |> run-capped(br, source)
         {{ e.trace:s }}dispatch-error {{ e.event_name:s }}: {{ e.message:s }}{{ dhint:s }}
     }: m
     |> observe(role: "user", text: m)
-    |> observe-says()
     |> observe-watch()
     |> observe-notes()
     |> app/tau_wire:count-out(kind: "result")
@@ -339,7 +334,6 @@ act = observe(role: "assistant", text: source) |> run-capped(br, source)
         event-denied: {{ ev:s }}
     }: m
     |> observe(role: "user", text: m)
-    |> observe-says()
     |> observe-watch()
     |> observe-notes()
     |> app/tau_wire:count-rejection(kind: "event-denied")
@@ -374,6 +368,35 @@ act = observe(role: "assistant", text: source) |> run-capped(br, source)
     |> observe(role: "user", text: m)
     |> app/tau_wire:count-rejection(kind: "scope-not-found")
 
+// The loop's analysis step — the redesign's core. After the interpreter
+// returns, the loop (not the runtime) drains the run's transition keys,
+// looks each up in std/guides, and DECIDES what enters context: a key
+// already in the ledger is skipped, a new key's teaching is observed into
+// the transcript as the loop's own visible act and receipted beside the
+// call records. Nothing is injected automatically, anywhere.
+tor consider-key { key: string }
+consider-key = std/store:query(guide_seen)
+! query m |> std/string-map:contains(m, k: key)
+    | yes |> _
+    | no |> std/guides:lookup(key)
+        | guide g |> std/string-map:set(m, k: key, v: 1)
+            |> inject-guide(key, text: g)
+        | not-found |> _
+
+tor inject-guide { key: string, text: string<*> }
+inject-guide = std/fmt:fmt.blk {
+domain reference — {{ key:s }}:
+{{ text:s }}
+    }: m |> observe(role: "user", text: m)
+        |> app/tau_wire:write-injection(key, text)
+    | written |> _
+    | skipped |> _
+    | failed e |> _
+
+tor analyze-transitions { br: *std/bridge:Bridge<session> }
+analyze-transitions = std/bridge:transitions(br): keys |> for(0..keys.len)
+    ! each i |> consider-key(key: keys[i])
+
 // The toolcall reply's accumulated args text is `{"program": "<wire>"}` —
 // the program string is the wire source. A missing/unparseable program is
 // a rejected turn, observed back like any other.
@@ -390,15 +413,15 @@ drive = app/tau_wire:channel()
         }: raw
             |> std/io:eprint.ln("  wire> {{ raw:s }}")
             |> app/tau_wire:write-response(text: raw)
-            | written |> act(br, source: raw) |> drain-calls(br, origin: "model")
-            | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model")
-            | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model")
+            | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
+            | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
+            | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
 | toolcall |> app/tau_wire:tooltake()
     | programs raw |> std/io:eprint.ln("  wire> {{ raw:s }}")
         |> app/tau_wire:write-response(text: raw)
-        | written |> act(br, source: raw) |> drain-calls(br, origin: "model")
-        | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model")
-        | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model")
+        | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
+        | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
+        | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br)
     | none |> no-program()
 
 // Zero bytes reached the wire — not a refused program, a silent turn.
@@ -468,65 +491,16 @@ tor clear-reply {}
 clear-reply = std/store:query(reply)
 ! query buf |> std/string:clear(s: buf) |> app/tau_wire:emitted-clear()
 
-// The seed: the language shown by example — ONE assistant turn carrying a
-// program that ends in a `say`. Per-scope (app/tau_wire:seed-text): a seed
-// naming a verb outside this vocabulary teaches a refusal, so `db` gets a
-// custody-chain seed while airline keeps its user-details lookup. The
-// vocabulary itself is not here: it lives in the system message, given,
-// never fetched.
-tor seed {}
-// The seed exchange: a user turn that STATES the id, then the assistant
-// program that uses exactly that id — few-shot for extract-from-user-
-// message, not copy-the-literal. Bare literal seeds taught verbatim
-// copying (alex_morgan_2048, 5 consecutive task7 turn-1s).
-seed = observe-human(text: "Hi, I need to cancel my flights XEHM4B and 59XX6W.")
-    |> observe(role: "assistant", text: "say(text: \"I\'d be happy to help — could you share your user ID so I can pull up those reservations?\")")
-    |> observe-human(text: "Sure — my user ID is emma_kim_9957.")
-    |> app/tau_wire:seed-text(): st |> observe(role: "assistant", text: st)
-
-// Demo-history injection (prototype, arm B-negative): when KOPIUM_DEMO is
-// set, seed the transcript with failure->error->self-correction exchanges
-// before the first real turn. Error strings are verbatim system output;
-// the recovery demonstrates the mapping. Positive demos are OUT (arm-B
-// positive poisoned session state, task-0 FATAL) — these teach recovery,
-// not success.
-tor demo-seed {}
-demo-seed = observe-human(text: "My user ID is DEMO_USER_0001, please look me up.")
-    |> observe(role: "assistant", text: "get-user-details(user_id: \"DEMO_USER_0001\") | found u |>\nsay(text: \"Found you, {{ u.user_id }}!\")")
-    |> observe(role: "user", text: "step 1/1 result: {\"branch\":\"missing\",\"value\":\"Error: User DEMO_USER_0001 not found\"}")
-    |> observe(role: "assistant", text: "get-user-details(user_id: \"demo_user_0001\") | found u |>\nsay(text: \"Found you, {{ u.user_id }}!\")")
-    |> observe(role: "user", text: "step 1/1 result: {\"branch\":\"found\",\"value\":\"{\\\"user_id\\\": \\\"demo_user_0001\\\", \\\"name\\\": {\\\"first_name\\\": \\\"Demo\\\"}}\"}")
-
-// Arm-B2: wire-only exemplar — the lookup error->retry exchange WITHOUT
-// the prose-collapse exemplar. Arm-B's prose turn is the suspected
-// collapse trigger (it models the failure mode in the agent's own voice).
-tor demo-wire-seed {}
-demo-wire-seed = observe-human(text: "My user ID is DEMO_USER_0001, please look me up.")
-    |> observe(role: "assistant", text: "get-user-details(user_id: \"DEMO_USER_0001\") | found u |>\nsay(text: \"Found you, {{ u.user_id }}!\")")
-    |> observe(role: "user", text: "step 1/1 result: {\"branch\":\"missing\",\"value\":\"Error: User DEMO_USER_0001 not found\"}")
-    |> observe(role: "assistant", text: "get-user-details(user_id: \"demo_user_0001\") | found u |>\nsay(text: \"Found you, {{ u.user_id }}!\")")
-    |> observe(role: "user", text: "step 1/1 result: {\"branch\":\"found\",\"value\":\"{\\\"user_id\\\": \\\"demo_user_0001\\\", \\\"name\\\": {\\\"first_name\\\": \\\"Demo\\\"}}\"}")
-
-tor demo-wire-gate {}
-demo-wire-gate = std/env:is-set(name: "KOPIUM_DEMO_WIRE")
-    | yes |> demo-wire-seed()
-    | no |> _
-
-tor demo-gate {}
-demo-gate = std/env:is-set(name: "KOPIUM_DEMO")
-    | yes |> demo-seed()
-    | no |> _
-
 // Boot: the system message never enters the transcript — `ask` splices a
 // fresh `sysdoc` render ahead of the history on every turn, so the
 // declared surface the model sees is always live: wire rules, "Your
 // vocabulary:" with signatures, the domain policy, and this session's
-// defined flows. Boot only stores the policy, seeds the example
-// program, and observes the first user turn.
+// defined flows. Boot only stores the policy and observes the first
+// user turn — nothing enters this transcript that did not happen.
 tor boot { br: *std/bridge:Bridge<session>, model: string, max_tokens: u32, temperature: string, bound: i64 }
 boot = app/tau_wire:inbound()
 | init p |> policy-note(text: p)
-    |> seed() |> demo-gate() |> demo-wire-gate() |> app/tau_wire:inbound()
+    |> app/tau_wire:inbound()
     | user u |> observe-human(text: u) |> app/tau_wire:auth-ensure()
         | ok |> loop(br, model, max_tokens, temperature, bound, fails: 0, silents: 0)
         | failed m |> app/tau_wire:die(msg: m)
@@ -558,6 +532,12 @@ std/string:from-page(text: "")
 | ok c |> std/string:take(s: c): v |> std/store:insert(domain_policy) { v }
     | row _ |> _
     | full f |> std/string:free(s: f)
+| err e |> app/tau_wire:die(msg: e)
+
+std/string-map:new()
+| map gm |> std/store:insert(guide_seen) { gm }
+    | row _ |> _
+    | full f |> std/string-map:free(m: f)
 | err e |> app/tau_wire:die(msg: e)
 
 app/tau_wire:scope-name(): sc

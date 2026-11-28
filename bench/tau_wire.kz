@@ -1123,17 +1123,6 @@ fn verbDifficulty(name: []const u8) u8 {
 // scope the bridge bound. A seed naming a verb outside the vocabulary
 // teaches a refusal, so the text is per-scope, not universal. `db` gets
 // the custody shape that is this surface's whole point: mint a conn token
-// on `| db`, spend it into a stream on `| row`, borrow the live row for a
-// column read, splice the value into a say.
-~pub tor seed-text {} -> string
-
-~proc seed-text|zig {
-    const scope = "airline-native";
-    if (std.mem.eql(u8, scope, "db"))
-        return "open-db(path: \"data.db\") | db c |>\nrows(conn: c, sql: \"SELECT name FROM sqlite_master\") | row s |>\ncol-text(stmt: s, index: 0) | ok t |>\nsay(text: \"first table: {{ t }}\")";
-    return "get-user-details(user_id: \"emma_kim_9957\") | found u |>\nget-reservation-details(reservation_id: r1.reservations[0]) | found r |>\nsay(text: \"Your reservation {{ r.reservation_id }} is confirmed — want its flight details?\")";
-}
-
 // The chat-completions endpoint — KOPIUM_API_URL overrides it so a
 // scripted-wire parity run can point the whole ask->drive->act path at a
 // local stub; unset is the real provider, unchanged.
@@ -1614,6 +1603,45 @@ var callsteps_seq: u64 = 0;
         return .{ .failed = "receipt create failed" };
     defer f.close();
     f.writeAll(text) catch return .{ .failed = "receipt write failed" };
+    return .{ .written = .{} };
+}
+
+// The guide-injection receipt — the transparency half of the loop's
+// analysis step. One JSON file per injection, seq-ordered, carrying the
+// receipt_call it landed after: what teaching entered context, keyed by
+// the transition that triggered it, is auditable against call_NNN.json
+// instead of inferred. Dedup skips write nothing — a missing file for a
+// key that already fired IS the dedup evidence.
+var guide_seq: u64 = 0;
+
+~pub tor write-injection { key: string<*>, text: string<*> }
+| written
+| skipped
+| failed string
+
+~proc write-injection|zig {
+    const dir = std.posix.getenv("KOPIUM_RECEIPT_DIR") orelse return .{ .skipped = .{} };
+    guide_seq += 1;
+    var pb: [1024]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "{s}/guide_{d:0>3}.json", .{ dir, guide_seq }) catch
+        return .{ .failed = "guide path too long" };
+    const f = std.fs.cwd().createFile(path, .{}) catch
+        return .{ .failed = "guide create failed" };
+    defer f.close();
+    const alloc = std.heap.page_allocator;
+    var out = std.ArrayListUnmanaged(u8){};
+    out.appendSlice(alloc, "{\"type\":\"guide_injection\",\"seq\":") catch return .{ .failed = "guide OOM" };
+    const seqs = std.fmt.allocPrint(alloc, "{d}", .{guide_seq}) catch return .{ .failed = "guide OOM" };
+    out.appendSlice(alloc, seqs) catch return .{ .failed = "guide OOM" };
+    out.appendSlice(alloc, ",\"receipt_call\":") catch return .{ .failed = "guide OOM" };
+    const cs = std.fmt.allocPrint(alloc, "{d}", .{receipt_seq}) catch return .{ .failed = "guide OOM" };
+    out.appendSlice(alloc, cs) catch return .{ .failed = "guide OOM" };
+    out.appendSlice(alloc, ",\"key\":\"") catch return .{ .failed = "guide OOM" };
+    jsonEscape(alloc, &out, key);
+    out.appendSlice(alloc, "\",\"text\":\"") catch return .{ .failed = "guide OOM" };
+    jsonEscape(alloc, &out, text);
+    out.appendSlice(alloc, "\"}\n") catch return .{ .failed = "guide OOM" };
+    f.writeAll(out.items) catch return .{ .failed = "guide write failed" };
     return .{ .written = .{} };
 }
 
