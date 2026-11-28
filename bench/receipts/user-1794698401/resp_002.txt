@@ -1,0 +1,2 @@
+transfer-to-human-agents(summary: "The request to open a SQLite database and list its tables is not directly supported by the current vocabulary. The available verbs do not include direct database operations like opening a connection or querying table structures.") |>
+say(text: "I'm sorry, but I can't assist with that request. Please contact human agents for further assistance.")

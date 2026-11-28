@@ -40,7 +40,7 @@ it by replay, not by argument.
 
 All in `/Users/larsde/src/kopium/bench/`:
 
-- `airline_guides.k` — `std/guide:add(tor -> branch)` teaching rows
+- `native_protocol.guides.k` — `std/guides:add(tor -> branch)` teaching rows
 - `gen_airline.kz` — `doctrineFor(name)` doc-append generator
 - `tau_wire.kz` — `callIO` (enforcement read-set, WMFX watch)
 - `tau-agent.k` — `demo-seed`/`demo-gate` (KOPIUM_DEMO exemplars),

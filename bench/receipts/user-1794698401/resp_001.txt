@@ -1,0 +1,1 @@
+note(text: "The request to open a SQLite database and list its tables is not directly supported by the current vocabulary. The available verbs do not include direct database operations like opening a connection or querying table structures.")

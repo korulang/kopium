@@ -1,4 +1,4 @@
-// native-protocol.k — the hand-written tool surface, declarations only.
+// native_protocol.k — the hand-written tool surface, declarations only.
 // Pure Koru (.k): no host lines. Proc bodies live in native_protocol.kz;
 // the contract the model learns lives here.
 //
@@ -6,6 +6,11 @@
 // typed data: borrow-checked, discharge-free.
 
 import std/runtime
+import std/guides
+
+// Doctrine rows are part of this module, not a separate guide module:
+// native_protocol.guides.k joins here at compile time.
+part guides
 
 // ------------------------------------------------------------------
 // VOICE — the only verb the user hears
@@ -147,8 +152,8 @@ pub tor transfer-to-human-agents { summary: string }
 
 // ------------------------------------------------------------------
 // GUIDES — recovery doctrine is keyed to the branches above and lives in
-// app/airline_guides (the slot-free live table). The authored {{ }} spec
-// is bench/guides/*.md; std/guide stays dumb and never interpolates.
+// the guides part (the slot-free live table). The authored {{ }} spec
+// is bench/guides/*.md; std/guides stays dumb and never interpolates.
 // ------------------------------------------------------------------
 
 // ------------------------------------------------------------------

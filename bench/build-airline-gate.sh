@@ -1,10 +1,10 @@
 #!/bin/sh
 # build-airline-gate.sh — rebuild the gate AND its compiled guide table.
 #
-# `std/guide:add` appends to `guide_table.txt` in the compile cwd (one line
-# per add invocation), so a stale table must be removed first or every
-# rebuild doubles the rows. The table lands beside the binaries, which is
-# where `std/guide`'s lookup reads it from (`<exe dir>/guide_table.txt`) —
+# `std/guides:add` upserts into `guide_table.txt` in the compile cwd (one row
+# per key), so a normal rebuild is idempotent; removing the file first is what
+# retires rows deleted from source. The table lands beside the binaries, which is
+# where the bridge guide lookup reads it from (`<exe dir>/guide_table.txt`) —
 # both airline-gate-binary and tau-agent-binary live in this directory and
 # share it.
 set -eu

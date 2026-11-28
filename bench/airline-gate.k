@@ -7,10 +7,9 @@ import std/io
 import app/native_protocol
 import app/gate_intake
 import app/tau_wire
-// The doctrine table (R4): compiles this file's `std/guide:add` rows to
-// `guide_table.txt` beside the binary, which `std/bridge` reads at each
-// dispatch. Imported for the TABLE, not for verbs.
-import app/airline_guides
+// The doctrine table rides app/native_protocol's guides part: compiling
+// this file harvests its `std/guides:add` rows to `guide_table.txt` beside
+// the binary, which `std/bridge` reads at each dispatch.
 import koru/yyjson
 
 pub tor event-name { source: string } -> string

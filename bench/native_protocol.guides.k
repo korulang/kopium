@@ -1,5 +1,5 @@
-// airline_guides.k — the airline domain's doctrine table for the
-// NATIVE protocol (native_protocol.k / native_protocol.kz).
+// native_protocol.guides.k — the airline domain's doctrine table,
+// joined into native_protocol.k by `part guides`.
 //
 // Keys are `tor` for facts true of every dispatch, and
 // `tor -> branch` for what one resolved outcome means / where it goes.
@@ -16,7 +16,6 @@
 // branch-keyed doctrine authored in bench/guides/*.md (this table is
 // the compiled, slot-free delivery of the same teaching).
 
-import std/guides
 
 // ============================================================================
 // FIELD TRUTH — what each verb takes and what its payload carries.

@@ -108,7 +108,7 @@ dependent-release ordering, module-qualified obligation collisions.
 
 - `native_protocol.k` contract text vs verified column — every "never/always"
   claim needs a cell.
-- `airline_guides.k` rows vs verified column — guides teach post-dispatch;
+- `native_protocol.guides.k` rows vs verified column — guides teach post-dispatch;
   anything the model must know BEFORE first dispatch belongs in the tor declarations / affordances render (no contract surface exists).
 - Seed text (`tau-agent.k` seed) vs verified shapes — the seed is fiction-in-
   history (never executes); does it teach shapes the gate would reject?
