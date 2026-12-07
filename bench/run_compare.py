@@ -241,12 +241,20 @@ def run_one(agent_cls, task, domain, gate=None, receipt_dir=None, eval_path=None
                 "termination_reason": "EXCEPTION",
                 "step_count": orch.step_count,
                 "max_steps": orch.max_steps,
+                "num_errors": orch.num_errors,
+                "max_errors": orch.max_errors,
+                "wall_s": round(time.monotonic() - t0, 1),
+                "seed": orch.seed,
             }, indent=2))
             print(f"    RUN DIED: {type(e).__name__}: {e} — partial state in {run_dir}", flush=True)
             autopsy.fire(run_dir)
         raise
     wall_s = time.monotonic() - t0
-    termination = str(getattr(res, "termination_reason", None) or orch.termination_reason)
+    # .value normalization — same one-vocabulary rule as run_airline:
+    # the orch.termination_reason fallback is an enum, str() gives
+    # "TerminationReason.X"; receipts keep "user_stop"-style values.
+    term = getattr(res, "termination_reason", None) or orch.termination_reason
+    termination = str(getattr(term, "value", term))
     print(f"    TERMINATION: {termination}  (steps {orch.step_count}/{orch.max_steps})", flush=True)
     if eval_path is not None:
         Path(eval_path).parent.mkdir(parents=True, exist_ok=True)
@@ -254,6 +262,10 @@ def run_one(agent_cls, task, domain, gate=None, receipt_dir=None, eval_path=None
         eval_payload["termination_reason"] = termination
         eval_payload["step_count"] = orch.step_count
         eval_payload["max_steps"] = orch.max_steps
+        eval_payload["num_errors"] = orch.num_errors
+        eval_payload["max_errors"] = orch.max_errors
+        eval_payload["wall_s"] = round(wall_s, 1)
+        eval_payload["seed"] = orch.seed
         Path(eval_path).write_text(json.dumps(eval_payload, indent=2))
         write_trajectory(Path(eval_path).parent / "trajectory.txt", res.messages)
     r = res.reward_info

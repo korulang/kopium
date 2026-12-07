@@ -51,6 +51,7 @@ def autopsy(run, log=None):
     # The recorded field is the oracle — inference below is the pre-fix
     # fallback for runs that predate termination recording.
     recorded = step_count = max_steps = None
+    meta = {}
     for candidate in (os.path.join(run, "receipt.json"), os.path.join(run, "eval.json")):
         if os.path.exists(candidate):
             try:
@@ -59,12 +60,18 @@ def autopsy(run, log=None):
                     recorded = d["termination_reason"]
                     step_count = d.get("step_count")
                     max_steps = d.get("max_steps")
+                    meta = {k: d[k] for k in
+                            ("wall_s", "duration_s", "num_errors", "max_errors", "seed")
+                            if k in d}
                     print(f"termination_reason (recorded in {os.path.basename(candidate)}): {recorded}")
                     if step_count is not None:
                         print(f"steps: {step_count}/{max_steps if max_steps is not None else '?'}")
                     break
             except Exception:
                 pass
+    for k in ("wall_s", "duration_s", "num_errors", "max_errors", "seed"):
+        if k in meta:
+            print(f"  {k}: {meta[k]}")
     if recorded is None:
         print("termination_reason: NOT RECORDED — pre-fix run, falling back to inference (UNVERIFIABLE)")
         steps = len(re.findall(r"Step \d+", logtext))
@@ -72,7 +79,7 @@ def autopsy(run, log=None):
         print(f"steps: {steps or '?'} | stop-tokens in log: {stops}")
         if stops == 0:
             print("STOP NEVER FIRED in log — run may have ended externally (cap or fatal), or log is missing")
-    elif str(recorded).endswith("MAX_STEPS"):
+    elif str(recorded).upper().endswith("MAX_STEPS"):
         print("  !! died at the step cap — trajectory is truncated, not finished; reward is not a verdict on the arc")
     fatal = re.search(r"kopium FATAL: (.+)", logtext)
     if fatal:
@@ -99,12 +106,39 @@ def autopsy(run, log=None):
     section("wire health")
     resp_files = sorted(glob.glob(os.path.join(receipts, "resp_*.txt")))
     empty = sum(1 for f in resp_files if os.path.getsize(f) == 0 or not open(f).read().strip())
-    checked_calls = 0
-    for f in resp_files:
-        checked_calls += open(f).read().count("checked(")
-    print(f"wire replies: {len(resp_files)} | empty: {empty} | checked() calls: {checked_calls}")
-    if checked_calls == 0 and resp_files:
-        print("  !! checked NEVER called — obligation discharge machinery unused")
+    # Discharge verbs — the obligation-closure paths the surface declares:
+    # resolve (survivor threads), checked (legacy spelling, pre-rename runs),
+    # cancel-reservation (outright), release (held bookings). Counted from
+    # callsteps' verb field — the dispatch record — because resp text also
+    # carries prose that merely mentions a verb. Runs predating callsteps
+    # fall back to a resp-text count, labeled as the upper bound it is.
+    DISCHARGE_VERBS = ("resolve", "checked", "cancel-reservation", "release")
+    discharges = {v: 0 for v in DISCHARGE_VERBS}
+    step_files_wh = sorted(glob.glob(os.path.join(receipts, "callsteps_*.jsonl")))
+    if step_files_wh:
+        for f in step_files_wh:
+            for line in open(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    verb = json.loads(line).get("verb")
+                except Exception:
+                    continue
+                if verb in discharges:
+                    discharges[verb] += 1
+        src = "callsteps"
+    else:
+        for f in resp_files:
+            text = open(f).read()
+            for v in DISCHARGE_VERBS:
+                discharges[v] += text.count(f"{v}(")
+        src = "resp-text (prose may inflate)" if resp_files else "none"
+    total_disch = sum(discharges.values())
+    fired = ", ".join(f"{v}={n}" for v, n in discharges.items() if n) or "none"
+    print(f"wire replies: {len(resp_files)} | empty: {empty} | discharge verbs ({src}): {fired}")
+    if total_disch == 0 and resp_files:
+        print("  !! NO discharge verb ever dispatched — obligation closure machinery unused")
 
     # --- 6. obligation end-state
     section("obligations at end")

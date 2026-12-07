@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from tau2.orchestrator.orchestrator import Orchestrator
@@ -135,6 +136,7 @@ def main() -> None:
         max_errors=DEFAULT_MAX_ERRORS,
         seed=42,
     )
+    t0 = time.monotonic()
     try:
         res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
     except BaseException as e:
@@ -146,6 +148,10 @@ def main() -> None:
         receipt["error"] = f"{type(e).__name__}: {e}"
         receipt["step_count"] = orch.step_count
         receipt["max_steps"] = orch.max_steps
+        receipt["num_errors"] = orch.num_errors
+        receipt["max_errors"] = orch.max_errors
+        receipt["wall_s"] = round(time.monotonic() - t0, 1)
+        receipt["seed"] = orch.seed
         receipt["agent_calls"] = agent.call_count
         (run_dir / "receipt.json").write_text(json.dumps(receipt, indent=1))
         write_exception(run_dir, e)
@@ -154,12 +160,18 @@ def main() -> None:
         autopsy.fire(run_dir)
         raise
 
-    termination = str(
-        getattr(res, "termination_reason", None) or orch.termination_reason
-    )
+    # .value normalization: res carries the string already; the
+    # orch.termination_reason fallback is an enum whose str() is
+    # "TerminationReason.X" — receipts keep one vocabulary ("user_stop").
+    term = getattr(res, "termination_reason", None) or orch.termination_reason
+    termination = str(getattr(term, "value", term))
     receipt["termination_reason"] = termination
     receipt["step_count"] = orch.step_count
     receipt["max_steps"] = orch.max_steps
+    receipt["num_errors"] = orch.num_errors
+    receipt["max_errors"] = orch.max_errors
+    receipt["wall_s"] = round(time.monotonic() - t0, 1)
+    receipt["seed"] = orch.seed
     receipt["reward"] = res.reward_info.reward
     receipt["db_check"] = str(res.reward_info.db_check)
     (run_dir / "receipt.json").write_text(json.dumps(receipt, indent=1))
