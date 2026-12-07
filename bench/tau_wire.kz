@@ -28,6 +28,7 @@ const std = @import("std");
 // body's history param is *std/string:String — a consumer that never imports
 // std/string itself still has to resolve the qualified host type.
 ~import std/string
+~import std/bridge
 
 // ============================================================================
 // STATE — process-lifetime counters and buffers. Session state lives in the
@@ -51,6 +52,22 @@ var receipt_seq: u64 = 0;
 
 var saw_eof: bool = false;
 
+// The one live session bridge, installed at boot. Structured guide-context
+// events read obligation spellings straight from its pool at render time.
+var guide_bridge: ?*@import("root").koru_std.koru_bridge.Bridge = null;
+
+// Guide-layer transport state. The interpreter shell emits only structured
+// context (never guide prose); the marshal-side guide engine answers each
+// context with zero or more guide lines plus a guide-end terminator. The
+// shell stores the already-rendered injections FIFO so the driving loop can
+// place them into the transcript at the same point the old in-wire injection
+// did. A bare shell user never opts in through init.guide_layer, so none of
+// this machinery emits or blocks.
+var guide_layer = false;
+var guide_context_seq: u64 = 0;
+var injected_guides = std.ArrayListUnmanaged([]const u8){};
+var injected_head: usize = 0;
+
 // Every response-body byte the transport delivered this call — the SSE stream
 // on success, the provider's error document on an HTTP refusal. Buffered so a
 // non-2xx can die with the provider's own words instead of reading as an
@@ -59,6 +76,11 @@ var saw_eof: bool = false;
 var resp_body: std.ArrayListUnmanaged(u8) = .{};
 
 var inbound_buf: [262144]u8 = undefined;
+
+// Affordance-footer cadence state. The key is the render minus its open-
+// obligations section: exactly the possession/callable surface whose change
+// justifies re-teaching the static block outside the numbered cadence.
+var last_afford_static_key: std.ArrayListUnmanaged(u8) = .{};
 
 // User replies captured by say() procs mid-run, FIFO.
 const PENDING_CAP = 16;
@@ -90,6 +112,66 @@ fn jsonEscape(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: 
             },
         }
     }
+}
+
+// Lossy UTF-8 sanitization — the fix for the split-multibyte death (measured
+// task-7: llama.cpp split a multi-byte sequence at a token boundary, the raw
+// bytes rode residue text into the next request body, and the server refused
+// the whole run with `invalid string: ill-formed UTF-8 byte`). Valid input
+// passes byte-identical; every invalid sequence becomes ONE U+FFFD per
+// maximal subpart — the lead byte plus however many continuation bytes the
+// sequence actually carried — so no valid content beyond the invalid bytes
+// is ever dropped.
+fn sanitizeUtf8(alloc: std.mem.Allocator, bytes: []const u8) []u8 {
+    if (std.unicode.utf8ValidateSlice(bytes))
+        return alloc.dupe(u8, bytes) catch @panic("kopium: OOM");
+    var out = std.ArrayListUnmanaged(u8){};
+    out.ensureTotalCapacity(alloc, bytes.len) catch @panic("kopium: OOM");
+    const replacement = "\xef\xbf\xbd"; // U+FFFD
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b < 0x80) {
+            out.append(alloc, b) catch @panic("kopium: OOM");
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            // A continuation byte or 0xF8+ in lead position — invalid alone.
+            out.appendSlice(alloc, replacement) catch @panic("kopium: OOM");
+            i += 1;
+            continue;
+        };
+        // Count the continuation bytes actually present (a truncated or
+        // interrupted sequence stops early — the interrupting byte is not
+        // part of this sequence and must survive).
+        var j: usize = 1;
+        while (j < seq_len and i + j < bytes.len and
+            bytes[i + j] >= 0x80 and bytes[i + j] < 0xC0) : (j += 1)
+        {}
+        if (j == seq_len) {
+            const slice = bytes[i .. i + seq_len];
+            if (std.unicode.utf8Decode(slice)) |_| {
+                out.appendSlice(alloc, slice) catch @panic("kopium: OOM");
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        // Invalid, overlong, surrogate, or truncated — one replacement char
+        // for the whole subpart.
+        out.appendSlice(alloc, replacement) catch @panic("kopium: OOM");
+        i += @max(j, 1);
+    }
+    return out.items;
+}
+
+// Probe surface for the sanitizer — same path `body` runs every request
+// through, exposed so scripted fixtures can pin the byte-level contract
+// without a live model.
+~pub tor sanitize-utf8 { text: string<*> } -> string
+
+~proc sanitize-utf8|zig {
+    return sanitizeUtf8(std.heap.page_allocator, text);
 }
 
 // `,"usage":{"prompt_tokens":N,"completion_tokens":N},"cost":X|null` then
@@ -873,6 +955,7 @@ fn jsonValid(s: []const u8) bool {
     const line = readInboundLine() orelse return .{ .eof = .{} };
     const kind = fieldKind(line);
     if (std.mem.eql(u8, kind, "init")) {
+        guide_layer = jsonBool(line, "guide_layer");
         const p = jsonStr(line, "policy") orelse return .{ .bad = "init line without policy" };
         return .{ .init = p };
     }
@@ -1065,7 +1148,7 @@ const verb_tags = [_]VerbTag{
     .{ .name = "get-reservation-details", .d = 0 }, .{ .name = "transfer-to-human-agents", .d = 0 },
     .{ .name = "open-db", .d = 0 }, .{ .name = "close-db", .d = 0 }, .{ .name = "finish-stmt", .d = 0 },
     .{ .name = "search-direct-flight", .d = 0 }, .{ .name = "search-onestop-flight", .d = 0 },
-    .{ .name = "select", .d = 1 }, .{ .name = "release", .d = 1 },
+    .{ .name = "select", .d = 1 }, .{ .name = "release", .d = 1 }, .{ .name = "abandon", .d = 1 },
     .{ .name = "cancel-reservation", .d = 1 }, .{ .name = "rows", .d = 1 }, .{ .name = "next-row", .d = 1 },
     .{ .name = "hold", .d = 2 }, .{ .name = "confirm", .d = 2 },
     .{ .name = "update-reservation-flights", .d = 2 }, .{ .name = "update-reservation-baggages", .d = 2 },
@@ -1109,6 +1192,44 @@ fn verbDifficulty(name: []const u8) u8 {
         tier -= 1;
     }
     return alloc.dupe(u8, fallback) catch "";
+}
+
+// The CALLABLE NOW footer cadence. Open obligations are the small dynamic
+// agenda and ride every footer verbatim; the possession/callable vocabulary
+// is dense on the first three model calls, then every fifth, plus any time
+// that static surface changes. `vocabulary()` remains the on-demand escape
+// the wire already teaches; this tor only decides what the loop repeats.
+// A render missing the bridge's section markers is malformed surface, not
+// something to guess around — die loud at the process invariant.
+~pub tor cadence-affordances { afford: string<*> } -> string
+
+~proc cadence-affordances|zig {
+    const alloc = std.heap.page_allocator;
+    const open_marker = "\nopen obligations";
+    const callable_marker = "\ncallable now:";
+    const open_idx = std.mem.indexOf(u8, afford, open_marker) orelse
+        @panic("kopium: affordance render missing open-obligations section");
+    const callable_rel = std.mem.indexOf(u8, afford[open_idx..], callable_marker) orelse
+        @panic("kopium: affordance render missing callable-now section");
+    const callable_idx = open_idx + callable_rel;
+
+    const dynamic = afford[open_idx + 1 .. callable_idx];
+
+    var key = std.ArrayListUnmanaged(u8){};
+    defer key.deinit(alloc);
+    key.appendSlice(alloc, afford[0..open_idx]) catch @panic("kopium: OOM");
+    key.appendSlice(alloc, afford[callable_idx..]) catch @panic("kopium: OOM");
+    const changed = !std.mem.eql(u8, last_afford_static_key.items, key.items);
+
+    last_afford_static_key.clearRetainingCapacity();
+    last_afford_static_key.appendSlice(alloc, key.items) catch @panic("kopium: OOM");
+
+    const dense = n_model_calls <= 3;
+    const periodic = n_model_calls % 5 == 0;
+    if (dense or periodic or changed) {
+        return alloc.dupe(u8, afford) catch @panic("kopium: OOM");
+    }
+    return alloc.dupe(u8, dynamic) catch @panic("kopium: OOM");
 }
 
 // The bound scope is the phantom-typed native surface — the
@@ -1168,10 +1289,20 @@ fn verbDifficulty(name: []const u8) u8 {
 var toolfrag_buf: std.ArrayListUnmanaged(std.ArrayListUnmanaged(u8)) = .{};
 var toolfrag_hi: usize = 0;
 
+// A tool_calls item is a real assistant completion even before/without an
+// arguments fragment: tau2 accepts AssistantMessage(tool_calls=...) with no
+// content, so the empty-completion classifier must never retry it away.
+~pub tor toolseen {}
+
+~proc toolseen|zig {
+    completion_tool_seen = true;
+}
+
 ~pub tor toolfrag { index: i64, text: string<*> }
 
 ~proc toolfrag|zig {
     if (index < 0) @panic("kopium: negative tool-call index");
+    completion_tool_seen = true;
     const i: usize = @intCast(index);
     const alloc = std.heap.page_allocator;
     while (toolfrag_buf.items.len <= i) toolfrag_buf.append(alloc, .{}) catch @panic("kopium: OOM");
@@ -1202,6 +1333,164 @@ var toolfrag_hi: usize = 0;
     toolfrag_hi = 0;
     if (out.items.len == 0) return .{ .none = .{} };
     return .{ .programs = out.items };
+}
+
+// ============================================================================
+// REASONING BRIDGE — streaming-channel rescue for reasoning-first models.
+// deepseek-reasoner/Muse stream substance in delta.reasoning_content while
+// delta.content stays empty or thin. Measured muse-spark-1.3-contributor
+// 2026-10-18: `reasoning:{"effort":"none"}` routed the whole reply to
+// reasoning_content and content arrived empty; ten of those read identically
+// to ten parse errors unless empties strike as their own kind. The content
+// channel cannot see those bytes unless the transport collects them here; the
+// fold below mirrors kopium_agent.py bridge_wire_text exactly: reasoning
+// present plus empty or thin content (<120 non-whitespace characters) appends
+// the reasoning tail as note(text: "..."). Ordinary content passes through
+// unchanged.
+// ============================================================================
+
+const REASONING_TAIL_CAP: usize = 1500;
+const THIN_CONTENT_CHARS: usize = 120;
+const ascii_ws = " \t\r\n\x0b\x0c";
+
+var reasoning_buf: std.ArrayListUnmanaged(u8) = .{};
+
+// Completion validity state for the in-flight attempt. Content is not
+// buffered here — the reply store owns it — but every streamed fragment is
+// counted so transport-record can tell a genuinely empty completion (no
+// content AND no reasoning) from the reasoning-bridge shape. finish_reason
+// is copied because length-truncated empties are not ordinary transients:
+// re-firing the identical body can reproduce the same truncation forever.
+var completion_content_nonws: usize = 0;
+var completion_reasoning_nonws: usize = 0;
+var completion_tool_seen: bool = false;
+var completion_finish_reason: std.ArrayListUnmanaged(u8) = .{};
+var failure_empty_kind: u8 = 0; // 0 = not empty-completion, 1 = ordinary empty, 2 = length-truncated empty
+var length_empty_retry_used: bool = false;
+
+fn countNonWs(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |ch| {
+        if (std.mem.indexOfScalar(u8, ascii_ws, ch) == null) n += 1;
+    }
+    return n;
+}
+
+fn reasoningBridgeEnabled() bool {
+    const v = std.posix.getenv("KOPIUM_REASONING_BRIDGE") orelse return true;
+    return !(std.ascii.eqlIgnoreCase(v, "off") or
+        std.mem.eql(u8, v, "0") or
+        std.ascii.eqlIgnoreCase(v, "false"));
+}
+
+fn utf8CharCount(bytes: []const u8) usize {
+    var n: usize = 0;
+    for (bytes) |ch| {
+        if ((ch & 0xC0) != 0x80) n += 1;
+    }
+    return n;
+}
+
+// The last cap Unicode codepoints, never opening inside a continuation
+// sequence. The stream's JSON strings are valid UTF-8; counting lead bytes
+// keeps the cap in characters rather than bytes.
+fn utf8Tail(bytes: []const u8, cap: usize) []const u8 {
+    const total = utf8CharCount(bytes);
+    if (total <= cap) return bytes;
+    const skip = total - cap;
+    var seen: usize = 0;
+    for (bytes, 0..) |ch, i| {
+        if ((ch & 0xC0) == 0x80) continue;
+        if (seen == skip) return bytes[i..];
+        seen += 1;
+    }
+    return bytes;
+}
+
+~pub tor reasonfrag { text: string<*> }
+
+~proc reasonfrag|zig {
+    completion_reasoning_nonws += countNonWs(text);
+    if (!reasoningBridgeEnabled()) return;
+    reasoning_buf.appendSlice(std.heap.page_allocator, text) catch @panic("kopium: OOM");
+}
+
+// Content fragments stay in the reply store; the transport only counts
+// non-whitespace bytes so a completed HTTP 200 can be classified as a real
+// completion or as a genuinely empty one before the wire accepts it.
+~pub tor contentfrag { text: string<*> }
+
+~proc contentfrag|zig {
+    completion_content_nonws += countNonWs(text);
+}
+
+// The terminal choice's finish_reason. Repeated writes replace rather than
+// append — providers emit at most one terminal reason, but a strange stream
+// must not concatenate into a reason nobody sent.
+~pub tor finish-reason { text: string<*> }
+
+~proc finish-reason|zig {
+    completion_finish_reason.clearRetainingCapacity();
+    completion_finish_reason.appendSlice(std.heap.page_allocator, text) catch @panic("kopium: OOM");
+}
+
+// Per-attempt reset. Retries pass through the same clear path as fresh
+// turns, so no prefix byte or finish reason leaks across attempts.
+~pub tor completion-clear {}
+
+~proc completion-clear|zig {
+    completion_content_nonws = 0;
+    completion_reasoning_nonws = 0;
+    completion_tool_seen = false;
+    completion_finish_reason.clearRetainingCapacity();
+    failure_empty_kind = 0;
+}
+
+~pub tor reasoning-clear {}
+
+~proc reasoning-clear|zig {
+    reasoning_buf.clearRetainingCapacity();
+}
+
+// Consume the turn's accumulated reasoning and decide the content-channel
+// wire text. `empty` exactly mirrors the old zero-byte verdict; every
+// non-empty non-triggered content string returns byte-identical. Activation
+// is the Python bridge's semantics: reasoning present AND content empty/
+// whitespace or thin after trimming. Empty content becomes the note alone;
+// thin content rides intact ahead of the note.
+~pub tor reasoning-fold { content: string<*> }
+| empty
+| wire string
+
+~proc reasoning-fold|zig {
+    const alloc = std.heap.page_allocator;
+    const content_trim = std.mem.trim(u8, content, ascii_ws);
+    const reasoning_trim = std.mem.trim(u8, reasoning_buf.items, ascii_ws);
+    const activate = reasoningBridgeEnabled() and reasoning_trim.len > 0 and
+        (content_trim.len == 0 or utf8CharCount(content_trim) < THIN_CONTENT_CHARS);
+
+    if (activate) {
+        const tail = utf8Tail(reasoning_buf.items, REASONING_TAIL_CAP);
+        const tail_chars = utf8CharCount(tail);
+        var note = std.ArrayListUnmanaged(u8){};
+        note.appendSlice(alloc, "note(text: \"") catch @panic("kopium: OOM");
+        jsonEscape(alloc, &note, tail);
+        note.appendSlice(alloc, "\")") catch @panic("kopium: OOM");
+
+        var out = std.ArrayListUnmanaged(u8){};
+        if (content_trim.len > 0) {
+            out.appendSlice(alloc, content) catch @panic("kopium: OOM");
+            out.append(alloc, '\n') catch @panic("kopium: OOM");
+        }
+        out.appendSlice(alloc, note.items) catch @panic("kopium: OOM");
+        std.debug.print("[reasoning-bridge-koru] folded {d} chars\n", .{tail_chars});
+        reasoning_buf.clearRetainingCapacity();
+        return .{ .wire = out.items };
+    }
+
+    reasoning_buf.clearRetainingCapacity();
+    if (content.len == 0) return .{ .empty = .{} };
+    return .{ .wire = alloc.dupe(u8, content) catch @panic("kopium: OOM") };
 }
 
 ~pub tor add-usage { p: i64, c: i64, cost: f64, has_cost: bool, cached: i64 }
@@ -1296,6 +1585,202 @@ var toolfrag_hi: usize = 0;
     if (status >= 200 and status < 300) return;
     std.debug.print("kopium FATAL: transport HTTP {d}: {s}\n", .{ status, resp_body.items });
     std.process.exit(1);
+}
+
+// ============================================================================
+// TRANSPORT RETRY — bounded resilience against transient failure. The HTTP
+// status and curl result code on the finished response are classified into
+// process-lifetime outcome state (one in-flight call at a time, like the
+// usage counters); transport-outcome reads it once the batch drains, and the
+// flow decides. Transient is exactly: an incomplete transfer (curlcode
+// non-zero — timeout, reset, aborted write), no HTTP response at all (status
+// 0 — connection refused, reset, or timed out before a status line; libcurl
+// harvests CURLINFO_RESPONSE_CODE 0 for all three) plus HTTP 429/500/502/503/504.
+// Every other non-2xx — 400 above all — is deterministic: retrying the
+// identical body can only fail again, so it fails fast and loud as before.
+// ============================================================================
+
+var outcome_kind: u8 = 0; // 0 = never written, 1 = ok, 2 = transient, 3 = fatal
+var outcome_reason: std.ArrayListUnmanaged(u8) = .{};
+var retry_count: u32 = 0;
+// Consecutive aborted-by-timeout transfers — the wedge streak. Reset by any
+// clean completion and by any failure that is not a timeout.
+var consecutive_timeouts: u32 = 0;
+
+fn setOutcome(kind: u8, reason: []const u8) void {
+    outcome_kind = kind;
+    outcome_reason.clearRetainingCapacity();
+    outcome_reason.appendSlice(std.heap.page_allocator, reason) catch @panic("kopium: OOM");
+}
+
+// Written from inside the `! finished` arm — the response's HTTP status
+// decides. Status 0 means no response arrived: the connection itself failed,
+// which is the transient class by definition.
+//
+// `curlcode` is the transfer's CURLcode (0 = CURLE_OK, 28 = OPERATION_TIMEDOUT),
+// and it is read FIRST: a transfer aborted by the hard timeout after the
+// response headers arrived still carries a 2xx status, and a body that stops
+// mid-stream is not the reply — retrying is safe only because send-retry
+// clears the reply buffer before re-firing. The wedged-server shape (measured
+// against the local llama.cpp server: accepts the request, never responds,
+// 0% CPU forever) harvests as curlcode 28 with status 0 — no bytes at all.
+~pub tor transport-record { status: i32, curlcode: i32 }
+
+~proc transport-record|zig {
+    if (curlcode != 0) {
+        if (curlcode == 28) {
+            consecutive_timeouts += 1;
+            const r = std.fmt.allocPrint(std.heap.page_allocator, "request timed out — the server never completed the response (curl 28, status {d})", .{status}) catch @panic("kopium: OOM");
+            setOutcome(2, r);
+        } else {
+            consecutive_timeouts = 0;
+            const r = std.fmt.allocPrint(std.heap.page_allocator, "transport error curl {d} — transfer did not complete (status {d})", .{ curlcode, status }) catch @panic("kopium: OOM");
+            setOutcome(2, r);
+        }
+        return;
+    }
+    if (status >= 200 and status < 300) {
+        consecutive_timeouts = 0;
+        // A completed 2xx is not necessarily a completion the wire may accept:
+        // deepseek-reasoner produced a terminal stream with neither content nor
+        // reasoning_content (measured task7 2026-11-30), and accepting it made
+        // tau2 construct an empty AssistantMessage. That shape is transient —
+        // the reply never existed — so classify it before transport-outcome can
+        // reset the consecutive-failure ladder. Reasoning-present empties are
+        // NOT this shape: they are the reasoning bridge's input. Toolcall
+        // fragments are also a real assistant completion even with both text
+        // channels empty.
+        if (completion_content_nonws == 0 and completion_reasoning_nonws == 0 and !completion_tool_seen) {
+            const finish = completion_finish_reason.items;
+            if (std.mem.eql(u8, finish, "length")) {
+                if (length_empty_retry_used) {
+                    failure_empty_kind = 2;
+                    const m = std.fmt.allocPrint(std.heap.page_allocator, "empty-completion truncation after one retry — finish_reason=length with neither content nor reasoning_content; the {d}-token generation cap truncates this model's reasoning before any wire exists", .{@as(u32, 800)}) catch @panic("kopium: OOM");
+                    setOutcome(3, m);
+                    std.debug.print("[empty-completion] fatal truncation after one retry (finish_reason=length)\n", .{});
+                } else {
+                    length_empty_retry_used = true;
+                    failure_empty_kind = 2;
+                    setOutcome(2, "empty completion with finish_reason=length — neither content nor reasoning_content arrived");
+                }
+            } else {
+                length_empty_retry_used = false;
+                failure_empty_kind = 1;
+                const m = std.fmt.allocPrint(std.heap.page_allocator, "empty completion — neither content nor reasoning_content arrived (finish_reason={s})", .{if (finish.len > 0) finish else "absent"}) catch @panic("kopium: OOM");
+                setOutcome(2, m);
+            }
+            return;
+        }
+        failure_empty_kind = 0;
+        length_empty_retry_used = false;
+        setOutcome(1, "");
+        return;
+    }
+    if (status == 0) {
+        consecutive_timeouts = 0;
+        setOutcome(2, "connection failed — no HTTP response (refused, reset, or timeout)");
+        return;
+    }
+    if (status == 429 or status == 500 or status == 502 or status == 503 or status == 504) {
+        consecutive_timeouts = 0;
+        const r = std.fmt.allocPrint(std.heap.page_allocator, "HTTP {d}", .{status}) catch @panic("kopium: OOM");
+        setOutcome(2, r);
+        return;
+    }
+    consecutive_timeouts = 0;
+    const r = std.fmt.allocPrint(std.heap.page_allocator, "transport HTTP {d}: {s}", .{ status, resp_body.items }) catch @panic("kopium: OOM");
+    setOutcome(3, r);
+}
+
+// The hard total-request timeout, milliseconds. KOPIUM_TIMEOUT_MS overrides;
+// the default is 120s — normal generations run ~40s at the 800-token cap,
+// and a wedged server never produces anything, so nothing legitimate crosses
+// it. Curled through multi.add.post as CURLOPT_TIMEOUT_MS.
+~pub tor timeout-ms {} -> i32
+
+~proc timeout-ms|zig {
+    if (std.posix.getenv("KOPIUM_TIMEOUT_MS")) |v| {
+        const ms = std.fmt.parseInt(i32, v, 10) catch return 120_000;
+        if (ms > 0) return ms;
+    }
+    return 120_000;
+}
+
+// The `| failed` branch of multi.start — the batch itself never started
+// (curl_multi_init or the easy add). Not one of the transient network
+// shapes and not an HTTP refusal either; it dies loud as before.
+~pub tor transport-record-failure { msg: string<*> }
+
+~proc transport-record-failure|zig {
+    const r = std.fmt.allocPrint(std.heap.page_allocator, "transport failed: {s}", .{msg}) catch @panic("kopium: OOM");
+    setOutcome(3, r);
+}
+
+// Read and consume the outcome one attempt recorded. A read with no write
+// behind it (the batch drained with no harvest — should never happen for a
+// one-transfer multi) is fatal, never a silent pass. A successful read also
+// resets the retry counter: the streak is consecutive-failure bounded.
+~pub tor transport-outcome {}
+| ok
+| transient string
+| fatal string
+
+~proc transport-outcome|zig {
+    const kind = outcome_kind;
+    outcome_kind = 0;
+    const reason = outcome_reason.items;
+    switch (kind) {
+        1 => {
+            retry_count = 0;
+            return .{ .ok = .{} };
+        },
+        2 => return .{ .transient = std.heap.page_allocator.dupe(u8, reason) catch @panic("kopium: OOM") },
+        3 => return .{ .fatal = std.heap.page_allocator.dupe(u8, reason) catch @panic("kopium: OOM") },
+        else => return .{ .fatal = "transport finished with no response harvested" },
+    }
+}
+
+// The retry decision, counting consecutive failures. At most 3 retries with
+// backoff 2s/5s/10s; the fourth consecutive failure is `over` and the flow
+// dies loud with the reason chain. `wait` logs the retry to stderr and
+// sleeps BEFORE the flow re-fires the request. resp_body resets here so the
+// next attempt's error document is not a collage of every failure so far.
+~pub tor transport-retry { reason: string<*> }
+| wait
+| over string
+
+~proc transport-retry|zig {
+    retry_count += 1;
+    if (retry_count > 3) {
+        retry_count = 0;
+        if (failure_empty_kind != 0) {
+            const m = std.fmt.allocPrint(std.heap.page_allocator, "empty-completion exhaustion — 4 consecutive completed responses carried neither content nor reasoning_content; last failure: {s}", .{reason}) catch @panic("kopium: OOM");
+            std.debug.print("[empty-completion] fatal exhaustion after 3 retries\n", .{});
+            return .{ .over = m };
+        }
+        // Three consecutive timeouts is the measured livelock signature: the
+        // server accepts the request and never responds, sitting at 0% CPU
+        // forever, and the livelock is per-request — which is why the retries
+        // were worth attempting, and why their exhaustion means the server
+        // itself is the wedge. Name it so the post-mortem says where to look.
+        if (consecutive_timeouts >= 3) {
+            const url = std.posix.getenv("KOPIUM_API_URL") orelse
+                "https://openrouter.ai/api/v1/chat/completions";
+            const m = std.fmt.allocPrint(std.heap.page_allocator, "transport still failing after 3 retries — {d} consecutive timeouts — the inference server at {s} is probably wedged (livelocked: accepts requests, never responds, 0% CPU); restart it. Last failure: {s}", .{ consecutive_timeouts, url, reason }) catch @panic("kopium: OOM");
+            return .{ .over = m };
+        }
+        const m = std.fmt.allocPrint(std.heap.page_allocator, "transport still failing after 3 retries — last failure: {s}", .{reason}) catch @panic("kopium: OOM");
+        return .{ .over = m };
+    }
+    if (failure_empty_kind != 0) {
+        std.debug.print("[empty-completion] retry {d}\n", .{retry_count});
+    } else {
+        std.debug.print("[wire] transport retry {d} after {s}\n", .{ retry_count, reason });
+    }
+    const backoff_ns = [_]u64{ 2_000_000_000, 5_000_000_000, 10_000_000_000 };
+    std.Thread.sleep(backoff_ns[retry_count - 1]);
+    resp_body.clearRetainingCapacity();
+    return .{ .wait = .{} };
 }
 
 // A reply that ran clean but moved neither n_say nor n_call reached
@@ -1421,21 +1906,6 @@ var observer_answered: bool = true;
     }
     _ = prose;
     return .{ .strike = .{} };
-}
-
-// A model reply that carried zero bytes is not a refused program — nothing
-// reached the wire to refuse. Measured muse-spark-1.3-contributor
-// 2026-10-18: `reasoning:{"effort":"none"}` on a reasoning model routes the
-// whole reply to reasoning_content and content arrives empty; ten of those
-// read identically to ten parse errors in session.json unless they strike
-// as their own kind. The streak still counts toward the bound.
-~pub tor blank { n: usize }
-| empty
-| wire
-
-~proc blank|zig {
-    if (n == 0) return .{ .empty = .{} };
-    return .{ .wire = .{} };
 }
 
 // Residue items the bridge bound (report lines and turn-level messages both
@@ -1645,6 +2115,162 @@ var guide_seq: u64 = 0;
     return .{ .written = .{} };
 }
 
+
+// ============================================================================
+// GUIDE-LAYER TRANSPORT — structured context out, rendered injections in.
+// This is transport only: no trigger evaluation, no keyword matching, no
+// outcome lookup, and no template interpolation lives here. The marshal-side
+// guide engine owns those decisions; this shell only serializes the state the
+// engine needs and accepts the rendered prose it chooses to place.
+// ============================================================================
+
+fn queueInjectedGuide(key: []const u8, text: []const u8) void {
+    const alloc = std.heap.page_allocator;
+
+    // Preserve the injection receipt contract here at the transport boundary:
+    // the file records exactly which rendered teaching the external engine
+    // placed, beside the model-call receipt sequence it preceded.
+    if (std.posix.getenv("KOPIUM_RECEIPT_DIR")) |dir| {
+        guide_seq += 1;
+        var pb: [1024]u8 = undefined;
+        if (std.fmt.bufPrint(&pb, "{s}/guide_{d:0>3}.json", .{ dir, guide_seq })) |path| {
+            if (std.fs.cwd().createFile(path, .{})) |f| {
+                defer f.close();
+                var receipt = std.ArrayListUnmanaged(u8){};
+                receipt.appendSlice(alloc, "{\"type\":\"guide_injection\",\"seq\":") catch @panic("kopium: OOM");
+                const seqs = std.fmt.allocPrint(alloc, "{d}", .{guide_seq}) catch @panic("kopium: OOM");
+                receipt.appendSlice(alloc, seqs) catch @panic("kopium: OOM");
+                receipt.appendSlice(alloc, ",\"receipt_call\":") catch @panic("kopium: OOM");
+                const cs = std.fmt.allocPrint(alloc, "{d}", .{receipt_seq}) catch @panic("kopium: OOM");
+                receipt.appendSlice(alloc, cs) catch @panic("kopium: OOM");
+                receipt.appendSlice(alloc, ",\"key\":\"") catch @panic("kopium: OOM");
+                jsonEscape(alloc, &receipt, key);
+                receipt.appendSlice(alloc, "\",\"text\":\"") catch @panic("kopium: OOM");
+                jsonEscape(alloc, &receipt, text);
+                receipt.appendSlice(alloc, "\"}\n") catch @panic("kopium: OOM");
+                f.writeAll(receipt.items) catch @panic("kopium: guide receipt write failed");
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const rendered = std.fmt.allocPrint(alloc,
+        "domain reference — {s}:\n{s}", .{ key, text }) catch @panic("kopium: OOM");
+    injected_guides.append(alloc, rendered) catch @panic("kopium: OOM");
+}
+
+// Read guide/guide-end lines answering one context. A user line may already
+// be in the pipe because tau2 answered the say before the marshal saw this
+// internal context; pend it exactly as callIO would, then keep waiting for
+// the batch terminator. The transcript order is still correct: the checkpoint
+// drains injected guides before pull()/drain() observes that pending user.
+fn readGuideBatch() void {
+    while (true) {
+        const line = readInboundLine() orelse return;
+        const kind = fieldKind(line);
+        if (std.mem.eql(u8, kind, "user")) {
+            const t = jsonStr(line, "text") orelse @panic("kopium: user line without text");
+            pushPending(t);
+            if (outstanding_user > 0) outstanding_user -= 1;
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "guide-end")) return;
+        if (!std.mem.eql(u8, kind, "guide"))
+            @panic("kopium: guide checkpoint expected guide or guide-end");
+        const key = jsonStr(line, "key") orelse @panic("kopium: guide line without key");
+        const text = jsonStr(line, "text") orelse @panic("kopium: guide line without text");
+        queueInjectedGuide(key, text);
+    }
+}
+
+fn appendContextString(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, name: []const u8, value: []const u8) void {
+    out.appendSlice(alloc, ",\"") catch @panic("kopium: OOM");
+    out.appendSlice(alloc, name) catch @panic("kopium: OOM");
+    out.appendSlice(alloc, "\":\"") catch @panic("kopium: OOM");
+    jsonEscape(alloc, out, value);
+    out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
+}
+
+fn beginGuideContext(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, phase: []const u8) u64 {
+    guide_context_seq += 1;
+    const seq = guide_context_seq;
+    out.appendSlice(alloc, "{\"kind\":\"guide-context\",\"seq\":") catch @panic("kopium: OOM");
+    const seqs = std.fmt.allocPrint(alloc, "{d}", .{seq}) catch @panic("kopium: OOM");
+    out.appendSlice(alloc, seqs) catch @panic("kopium: OOM");
+    out.appendSlice(alloc, ",\"phase\":\"") catch @panic("kopium: OOM");
+    out.appendSlice(alloc, phase) catch @panic("kopium: OOM");
+    out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
+    return seq;
+}
+
+fn guideCheckpointText(phase: []const u8, text: []const u8) void {
+    if (!guide_layer) return;
+    const alloc = std.heap.page_allocator;
+    var out = std.ArrayListUnmanaged(u8){};
+    _ = beginGuideContext(&out, alloc, phase);
+    appendContextString(&out, alloc, "text", text);
+    out.appendSlice(alloc, "}") catch @panic("kopium: OOM");
+    writeOut(out.items);
+    readGuideBatch();
+}
+
+fn guideCheckpointTurn(br: *@import("root").koru_std.koru_bridge.Bridge, afford: []const u8) void {
+    if (!guide_layer) {
+        br.transition_keys.clearRetainingCapacity();
+        return;
+    }
+    const alloc = std.heap.page_allocator;
+    var out = std.ArrayListUnmanaged(u8){};
+    _ = beginGuideContext(&out, alloc, "turn");
+    out.appendSlice(alloc, ",\"transitions\":[") catch @panic("kopium: OOM");
+    for (br.transition_keys.items, 0..) |key, i| {
+        if (i > 0) out.appendSlice(alloc, ",") catch @panic("kopium: OOM");
+        out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
+        jsonEscape(alloc, &out, key);
+        out.appendSlice(alloc, "\"") catch @panic("kopium: OOM");
+    }
+    out.appendSlice(alloc, "]") catch @panic("kopium: OOM");
+    appendContextString(&out, alloc, "open_reservations", spellingsForObligation("reservation-open"));
+    appendContextString(&out, alloc, "held_bookings", spellingsForObligation("held"));
+    appendContextString(&out, alloc, "affordances", afford);
+    out.appendSlice(alloc, "}") catch @panic("kopium: OOM");
+    writeOut(out.items);
+    br.transition_keys.clearRetainingCapacity();
+    readGuideBatch();
+}
+
+~pub tor guide-checkpoint-user { text: string<*> }
+
+~proc guide-checkpoint-user|zig {
+    guideCheckpointText("user", text);
+}
+
+~pub tor guide-checkpoint-assistant { text: string<*> }
+
+~proc guide-checkpoint-assistant|zig {
+    guideCheckpointText("assistant", text);
+}
+
+~pub tor guide-checkpoint-turn { br: *std/bridge:Bridge<session>, afford: string<*> }
+
+~proc guide-checkpoint-turn|zig {
+    guideCheckpointTurn(br, afford);
+}
+
+~pub tor take-injected-guide {}
+| some string
+| none
+
+~proc take-injected-guide|zig {
+    if (injected_head >= injected_guides.items.len) return .{ .none = .{} };
+    const s = injected_guides.items[injected_head];
+    injected_head += 1;
+    if (injected_head == injected_guides.items.len) {
+        injected_guides.clearRetainingCapacity();
+        injected_head = 0;
+    }
+    return .{ .some = s };
+}
+
 ~pub tor die { msg: string<*> }
 
 ~proc die|zig {
@@ -1668,7 +2294,13 @@ var guide_seq: u64 = 0;
     out.appendSlice(alloc, "{\"model\":\"") catch @panic("kopium: OOM");
     out.appendSlice(alloc, model) catch @panic("kopium: OOM");
     out.appendSlice(alloc, "\",\"stream\":true,\"max_tokens\":") catch @panic("kopium: OOM");
-    const budget = std.fmt.allocPrint(alloc, "{d}", .{max_tokens}) catch @panic("kopium: OOM");
+    // Wire replies are a few hundred tokens; longer generations are the
+    // measured server-wedge shape. The transport enforces the cap no matter
+    // what a caller passes — truncation surfaces as malformed wire and the
+    // ordinary reject-teaching path, never as a silent 10k-token decode.
+    const generation_cap: u32 = 800;
+    const capped_max_tokens = @min(max_tokens, generation_cap);
+    const budget = std.fmt.allocPrint(alloc, "{d}", .{capped_max_tokens}) catch @panic("kopium: OOM");
     out.appendSlice(alloc, budget) catch @panic("kopium: OOM");
     out.appendSlice(alloc, ",\"temperature\":") catch @panic("kopium: OOM");
     out.appendSlice(alloc, temperature) catch @panic("kopium: OOM");
@@ -1707,5 +2339,54 @@ var guide_seq: u64 = 0;
     out.appendSlice(alloc, history.data) catch @panic("kopium: OOM");
     out.appendSlice(alloc, "]") catch @panic("kopium: OOM");
     out.appendSlice(alloc, "}") catch @panic("kopium: OOM");
-    return out.toOwnedSlice(alloc) catch @panic("kopium: OOM");
+    // The whole serialized body passes the UTF-8 sanitizer — the single
+    // funnel every request bytes-wise crosses, so model output rode in on
+    // ANY path (residue text, notes, tool results, say echoes) is covered.
+    // The JSON structure itself is ASCII and passes byte-identical; only
+    // ill-formed sequences — llama.cpp's split-multibyte token-boundary
+    // bytes, the measured task-7 death — become U+FFFD. The receipt writes
+    // this same sanitized body, so call_NNN.json stays the exact bytes the
+    // server was offered.
+    const raw = out.toOwnedSlice(alloc) catch @panic("kopium: OOM");
+    return sanitizeUtf8(alloc, raw);
+}
+
+
+// ============================================================================
+// GUIDE RENDERING CONTEXT — the live pool projection keyword templates use.
+// One process is one session, so boot installs the bridge once; the spellings
+// below are harvested at injection time, never snapshotted into a guide row.
+// ============================================================================
+
+~pub tor guide-bridge { br: *std/bridge:Bridge<session> }
+
+~proc guide-bridge|zig {
+    guide_bridge = br;
+}
+
+fn spellingsForObligation(obligation: []const u8) []const u8 {
+    const br = guide_bridge orelse return "none";
+    const alloc = std.heap.page_allocator;
+    var out = std.ArrayListUnmanaged(u8){};
+    for (br.pool.handles.items) |h| {
+        if (h.discharged or h.tainted) continue;
+        if (!std.mem.eql(u8, h.obligation_name, obligation)) continue;
+        if (out.items.len > 0) out.appendSlice(alloc, ", ") catch @panic("kopium: OOM");
+        const spelling = if (h.reference_name.len > 0) h.reference_name else h.handle_id;
+        out.appendSlice(alloc, spelling) catch @panic("kopium: OOM");
+    }
+    if (out.items.len == 0) return "none";
+    return out.items;
+}
+
+~pub tor open-reservation-spellings {} -> string
+
+~proc open-reservation-spellings|zig {
+    return spellingsForObligation("reservation-open");
+}
+
+~pub tor held-booking-spellings {} -> string
+
+~proc held-booking-spellings|zig {
+    return spellingsForObligation("held");
 }

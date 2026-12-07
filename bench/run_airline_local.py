@@ -113,9 +113,13 @@ def main() -> None:
     )
 
     reward = None
+    termination = None
     try:
         result = run_simulation(orchestrator, evaluation_type=EvaluationType.ALL)
         reward = result.reward_info.reward
+        termination = str(
+            getattr(result, "termination_reason", None) or orchestrator.termination_reason
+        )
     finally:
         print("\n===== agent trace =====")
         for line in agent.trace:
@@ -123,6 +127,9 @@ def main() -> None:
         agent.stop()
         rlog.event(
             "run_end", reward=reward,
+            termination_reason=termination,
+            step_count=orchestrator.step_count,
+            max_steps=orchestrator.max_steps,
             agent_calls=agent.call_count, gen_calls=agent.gen_calls,
             rejections=agent.rejections,
             log=str(rlog.path),
@@ -130,6 +137,7 @@ def main() -> None:
         rlog.close()
 
     print("=" * 60)
+    print(f"TERMINATION       : {termination}  (steps {orchestrator.step_count}/{orchestrator.max_steps})")
     print(f"Reward            : {result.reward_info.reward}")
     print(f"Agent calls       : {agent.call_count} (gen calls: {agent.gen_calls}, rejections: {agent.rejections})")
     print(f"Messages          : {len(result.messages)}")

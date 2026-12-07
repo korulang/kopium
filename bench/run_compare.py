@@ -35,6 +35,7 @@ import litellm
 from tau2.agent.llm_agent import LLMAgent
 from tau2.config import DEFAULT_MAX_ERRORS, DEFAULT_MAX_STEPS
 from tau2.orchestrator.orchestrator import Orchestrator
+from kopium_orchestrator import KopiumOrchestrator
 from tau2.runner import build_environment, build_user, get_tasks, run_simulation
 from tau2.data_model.message import AssistantMessage
 from tau2.evaluator.evaluator import EvaluationType
@@ -62,6 +63,16 @@ litellm.model_cost["openrouter/deepseek/deepseek-v4.1-flash"] = {
     "input_cost_per_token": 0.3e-6,
     "output_cost_per_token": 1.2e-6,
     "max_tokens": 1048576,
+    "litellm_provider": "openrouter",
+    "mode": "chat",
+}
+
+# openai/gpt-4o-mini — weak-GPT probe arm. $0.15/M prompt, $0.60/M
+# completion, 128k ctx (OpenRouter api/v1/models, verified 2026-11-30).
+litellm.model_cost["openrouter/openai/gpt-4o-mini"] = {
+    "input_cost_per_token": 0.15e-6,
+    "output_cost_per_token": 0.60e-6,
+    "max_tokens": 128000,
     "litellm_provider": "openrouter",
     "mode": "chat",
 }
@@ -196,7 +207,7 @@ def run_one(agent_cls, task, domain, gate=None, receipt_dir=None, eval_path=None
         )
     user = build_user("user_simulator", env, task, llm=LLM,
                       llm_args=user_llm_args)
-    orch = Orchestrator(
+    orch = KopiumOrchestrator(
         domain=domain,
         agent=agent,
         user=user,
@@ -213,10 +224,15 @@ def run_one(agent_cls, task, domain, gate=None, receipt_dir=None, eval_path=None
     t0 = time.monotonic()
     res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
     wall_s = time.monotonic() - t0
+    termination = str(getattr(res, "termination_reason", None) or orch.termination_reason)
+    print(f"    TERMINATION: {termination}  (steps {orch.step_count}/{orch.max_steps})", flush=True)
     if eval_path is not None:
         Path(eval_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(eval_path).write_text(
-            json.dumps(res.reward_info.model_dump(mode="json"), indent=2))
+        eval_payload = res.reward_info.model_dump(mode="json")
+        eval_payload["termination_reason"] = termination
+        eval_payload["step_count"] = orch.step_count
+        eval_payload["max_steps"] = orch.max_steps
+        Path(eval_path).write_text(json.dumps(eval_payload, indent=2))
     r = res.reward_info
     db = getattr(r, "db_check", None)
     dbok = bool(db and db.db_match) if db else None

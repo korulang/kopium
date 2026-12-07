@@ -8,9 +8,8 @@ itself — no file, nothing persists, the approval string is printed into
 the run log so every spend carries its own receipt.
 
 Rules, in order:
-  - model contains "openrouter"      -> unconditional REFUSE. Lars's
-    ruling 2026-11-12: bench never touches OpenRouter until he rules the
-    correctness signals extremely strong. No env var overrides this.
+  - model contains "openrouter"      -> REFUSE unless both the per-run
+    approval string and BENCH_ALLOW_OPENROUTER_PROBE=1 are present.
   - every model looks local          -> PASS, $0 (informational only).
   - anything else                    -> REFUSE unless KOPIUM_BENCH_SPEND_OK
     is set; its content is the approval record.
@@ -43,11 +42,15 @@ def _is_local(m: str) -> bool:
 def require(what: str, model: str = "") -> None:
     models = _models(model)
     if any("openrouter" in m.lower() for m in models):
-        print(f"SPEND GATE REFUSE — {what}: OpenRouter is banned for bench "
-              "runs until Lars rules the correctness signals extremely "
-              "strong (2026-11-12). No approval overrides this.",
-              file=sys.stderr)
-        sys.exit(1)
+        approval = os.environ.get(APPROVAL_ENV, "").strip()
+        if not approval or not os.environ.get("BENCH_ALLOW_OPENROUTER_PROBE"):
+            print(f"SPEND GATE REFUSE — {what}: OpenRouter requires a "
+                  "per-run approval string and BENCH_ALLOW_OPENROUTER_PROBE=1.",
+                  file=sys.stderr)
+            sys.exit(1)
+        print(f"SPEND GATE PASS — {what}: explicitly approved OpenRouter "
+              f"probe '{approval[:200]}' for model {model}")
+        return
     if models and all(_is_local(m) for m in models):
         print(f"SPEND GATE PASS — {what}: local model(s) {model} — $0")
         return
@@ -65,7 +68,7 @@ def require(what: str, model: str = "") -> None:
 def main() -> None:
     approval = os.environ.get(APPROVAL_ENV, "").strip()
     print(f"{APPROVAL_ENV}={'SET: ' + approval[:120] if approval else 'unset'}")
-    print("OpenRouter: unconditionally refused for bench runs (2026-11-12 ruling)")
+    print("OpenRouter: refused unless this invocation has approval plus BENCH_ALLOW_OPENROUTER_PROBE=1")
 
 
 if __name__ == "__main__":

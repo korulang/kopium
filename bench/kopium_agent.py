@@ -23,6 +23,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -39,6 +40,8 @@ from tau2.data_model.message import (
 )
 from tau2.environment.toolkit import Tool
 
+from guide_engine import GuideEngine
+
 HERE = Path(__file__).parent
 
 # A silent wire is a wedged wire: a dead agent whose stdout stays open (a
@@ -47,6 +50,174 @@ HERE = Path(__file__).parent
 # streamed model call may legitimately take minutes between turns, so the
 # bound is generous; beyond it the run fails loudly instead of hanging.
 READ_TIMEOUT_S = 900.0
+
+
+# ============================================================================
+# REASONING BRIDGE — experimental, best-effort, backwards-compatible.
+#
+# Reasoning-first models (deepseek-reasoner, Muse) emit substance in the
+# response's reasoning_content / reasoning field and return EMPTY or thin
+# content. Measured 2026-11-30 (/tmp/pro-t7.log): a deepseek-reasoner run
+# died at step 32 to `AssistantMessage must have either content or
+# tool_calls` — the harness starves an entire model class.
+#
+# The bridge is the kopium-native fold: when starvation is detected, the
+# reasoning tail is folded into a `note(text: "...")` wire line — reasoning
+# lands in the observer lane where reasoning belongs — and whatever real
+# content the model emitted rides intact ahead of it. Real content is never
+# overwritten or discarded.
+#
+# Gate: activates ONLY when reasoning fields are present AND content is
+# empty/thin. Models that emit normal content (deepseek-chat, gpt-4o-mini,
+# Inkling) pass through byte-identical. KOPIUM_REASONING_BRIDGE=off
+# disables entirely. Default: on.
+#
+# Architectural note (measured 2026-11-30, zero-spend): in the live harness
+# the chat-completions stream is read inside the Koru agent binary —
+# handle-delta in tau-agent.k reads `delta.content` and drops
+# `reasoning_content` — so the extraction point for live activation is the
+# Koru transport. This module is the universal, provider-variant-tolerant
+# transform that path (or any Python transport) calls; probe_bridge.py
+# verifies it against synthetic fixtures with no live API calls.
+# ============================================================================
+
+# Reasoning is prose; the tail carries the conclusion the model was heading
+# for when the budget or the channel split cut it off. 1500 chars ≈ the
+# last few paragraphs — enough to reconstruct intent, small enough that the
+# observer lane is not flooded.
+REASONING_TAIL_CAP = 1500
+
+# "Thin" content: the model emitted something, but not enough to carry a
+# real wire turn. Tunable — the honest signal is that reasoning vastly
+# outweighs content, but a length floor is the simple first cut.
+THIN_CONTENT_CHARS = 120
+
+BRIDGE_ENV = "KOPIUM_REASONING_BRIDGE"
+
+bridge_activation_count = 0
+
+
+def _bridge_enabled() -> bool:
+    return os.environ.get(BRIDGE_ENV, "on").strip().lower() not in ("off", "0", "false")
+
+
+def extract_reasoning(message: dict) -> Optional[str]:
+    """Provider-variant-tolerant reasoning extraction.
+
+    OpenRouter/deepseek: `reasoning_content` (string). Some providers:
+    `reasoning` as a bare string, or as an object carrying content/text.
+    """
+    if not isinstance(message, dict):
+        return None
+    rc = message.get("reasoning_content")
+    if isinstance(rc, str) and rc.strip():
+        return rc
+    r = message.get("reasoning")
+    if isinstance(r, str) and r.strip():
+        return r
+    if isinstance(r, dict):
+        for key in ("content", "text"):
+            v = r.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+    return None
+
+
+def _koru_escape(text: str) -> str:
+    """Escape prose for embedding inside a koru wire string literal.
+
+    The wire parser resolves the model's escapes to real bytes
+    (tau_wire.kz:713 — JSON-style escapes), so this is the inverse: the
+    minimal set that keeps the literal one-line and unambiguous.
+    """
+    out = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def fold_reasoning_note(reasoning: str) -> str:
+    """The observer-lane wire line: reasoning tail inside note(text: ...)."""
+    tail = reasoning[-REASONING_TAIL_CAP:] if len(reasoning) > REASONING_TAIL_CAP else reasoning
+    return f'note(text: "{_koru_escape(tail)}")'
+
+
+def bridge_wire_text(content: Optional[str], reasoning: Optional[str],
+                     model: str = "") -> tuple[str, bool]:
+    """The kopium-native fold, on assembled reply text.
+
+    Returns (wire_text, activated). Passthrough — byte-identical content,
+    activated=False — unless reasoning is present AND content is empty or
+    thin. Never overwrites or discards real content: thin content rides
+    intact ahead of the appended note line.
+    """
+    if not _bridge_enabled() or not reasoning or not reasoning.strip():
+        return (content or "", False)
+    body = (content or "").strip()
+    empty = not body
+    thin = not empty and len(body) < THIN_CONTENT_CHARS
+    if not empty and not thin:
+        return (content or "", False)
+
+    global bridge_activation_count
+    bridge_activation_count += 1
+    note = fold_reasoning_note(reasoning)
+    folded = min(len(reasoning), REASONING_TAIL_CAP)
+    kind = "empty" if empty else "thin"
+    print(
+        f"[reasoning-bridge] activated kind={kind} model={model or 'unknown'} "
+        f"reasoning_len={len(reasoning)} folded={folded} content_len={len(body)}",
+        file=sys.stderr,
+    )
+    if empty:
+        return (note, True)
+    return (f"{content}\n{note}", True)
+
+
+def bridge_chat_completion(resp: dict) -> dict:
+    """The universal response-path entry: a parsed chat-completions response
+    in, a response out whose message content carries the folded wire text.
+
+    Untriggered responses pass through untouched — the same object, no copy,
+    no mutation. Triggered responses return a shallow copy chain so the
+    caller's original fixture is never mutated either.
+    """
+    if not _bridge_enabled() or not isinstance(resp, dict):
+        return resp
+    try:
+        message = resp["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError):
+        return resp
+    reasoning = extract_reasoning(message)
+    content = message.get("content")
+    wire, activated = bridge_wire_text(
+        content if isinstance(content, str) else "",
+        reasoning,
+        model=str(resp.get("model") or ""),
+    )
+    if not activated:
+        return resp
+    out = dict(resp)
+    choices = list(resp["choices"])
+    choice = dict(choices[0])
+    msg = dict(message)
+    msg["content"] = wire
+    choice["message"] = msg
+    choices[0] = choice
+    out["choices"] = choices
+    return out
+
 
 
 class KopiumAgentState:
@@ -77,6 +248,7 @@ class KopiumAgent(HalfDuplexAgent[KopiumAgentState]):
         self.call_count = 0
         self._proc: Optional[subprocess.Popen] = None
         self._buf = b""
+        self.guide_engine = GuideEngine(self.binary.parent / "guide_table.txt")
 
     # ------------------------------------------------------------ the pipe
     def _ensure_proc(self) -> subprocess.Popen:
@@ -99,9 +271,16 @@ class KopiumAgent(HalfDuplexAgent[KopiumAgentState]):
             stdout=subprocess.PIPE,
             cwd=HERE,
             bufsize=0,
-            env={**os.environ, "KOPIUM_MODEL": self.llm.removeprefix("openrouter/")},
+            env={
+                **os.environ,
+                "KOPIUM_MODEL": self.llm.removeprefix("openrouter/"),
+                # separate transport key from the user-sim's OpenRouter key:
+                # KOPIUM_TRANSPORT_KEY overrides what the wire sends as Bearer
+                **({"OPENROUTER_API_KEY": os.environ["KOPIUM_TRANSPORT_KEY"]}
+                   if os.environ.get("KOPIUM_TRANSPORT_KEY") else {}),
+            },
         )
-        self._send({"kind": "init", "policy": self.domain_policy})
+        self._send({"kind": "init", "policy": self.domain_policy, "guide_layer": True})
         return self._proc
 
     def _send(self, obj: dict) -> None:
@@ -136,22 +315,35 @@ class KopiumAgent(HalfDuplexAgent[KopiumAgentState]):
                 return line
             self._buf += chunk
 
+    def _answer_guide_context(self, obj: dict) -> None:
+        """Render and return the guide batch for one structured wire event."""
+        guides = self.guide_engine.guides_for_context(obj)
+        for guide in guides:
+            self._send({"kind": "guide", "key": guide.key, "text": guide.text})
+        self._send({"kind": "guide-end", "seq": obj.get("seq", 0)})
+
     def _recv(self) -> dict:
         assert self._proc is not None and self._proc.stdout is not None
-        line = self._readline().decode("utf-8", errors="replace")
-        rc = self._proc.poll()
-        if not line:
-            raise RuntimeError(
-                f"kopium agent produced no output (process rc={rc}); "
-                "stderr above is the wire's own account"
-            )
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise RuntimeError(f"kopium agent emitted a non-JSON line: {line!r}") from e
-        if not isinstance(obj, dict) or obj.get("kind") not in ("say", "call"):
-            raise RuntimeError(f"kopium agent emitted a malformed line: {line!r}")
-        return obj
+        while True:
+            line = self._readline().decode("utf-8", errors="replace")
+            rc = self._proc.poll()
+            if not line:
+                raise RuntimeError(
+                    f"kopium agent produced no output (process rc={rc}); "
+                    "stderr above is the wire's own account"
+                )
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"kopium agent emitted a non-JSON line: {line!r}") from e
+            if not isinstance(obj, dict):
+                raise RuntimeError(f"kopium agent emitted a malformed line: {line!r}")
+            if obj.get("kind") == "guide-context":
+                self._answer_guide_context(obj)
+                continue
+            if obj.get("kind") not in ("say", "call"):
+                raise RuntimeError(f"kopium agent emitted a malformed line: {line!r}")
+            return obj
 
     # ------------------------------------------------------------ the turn
     def get_init_state(

@@ -48,15 +48,6 @@ std/store:new(reply, capacity: 2) { *std/string:String<instance!> }
 // init has arrived.
 std/store:new(domain_policy, capacity: 2) { *std/string:String<instance!> }
 
-// The injected-guide ledger — session-lived, owned by THIS loop: a
-// transition key enters it when its teaching lands in the transcript, and
-// only then. Dedup against anything else (a runtime ledger, a firing
-// count) is dedup against the wrong truth. The map dupe-and-owns its
-// keys, so nothing here aliases the run arena the keys drained out of.
-std/store:new(guide_seen, capacity: 2) { *std/string-map:Map_string_i64<map!> }
-
-
-
 tor collect { text: string<*> }
 collect = std/store:query(reply)
 ! query buf |> std/string:append(s: buf, text)
@@ -105,7 +96,7 @@ note-usage-cost = koru/yyjson:object.get(doc, v: u, key: "cost")
 // the per-index buffer in tau_wire (missing `index` = slot 0), and `take`
 // extracts each call's `program` field at end-of-turn.
 tor one-toolcall { doc: *koru/yyjson:Doc<open>, t0: *koru/yyjson:Value }
-one-toolcall = koru/yyjson:object.get(doc, v: t0, key: "index")
+one-toolcall = app/tau_wire:toolseen() |> koru/yyjson:object.get(doc, v: t0, key: "index")
 | found iv |> koru/yyjson:as.int(doc, v: iv)
     | ok ix |> one-toolcall-args(doc, t0, index: ix)
     | wrong-type |> _
@@ -134,33 +125,114 @@ note-toolcalls = koru/yyjson:object.get(doc, v: r, key: "choices")
     | out-of-range |> _
 | not-found |> _
 
+// Content and reasoning are independent channels inside the same delta.
+// Content still accumulates exactly as before; reasoning fragments ride a
+// transport-side buffer and are only consulted at end-of-turn by
+// reasoning-fold. `reasoning_content` is the priority spelling; bare
+// `reasoning` strings and object content/text spellings are tolerated.
+tor collect-delta-content { doc: *koru/yyjson:Doc<open>, dv: *koru/yyjson:Value }
+collect-delta-content = koru/yyjson:object.get(doc, v: dv, key: "content")
+| found tv |> koru/yyjson:as.string(doc, v: tv)
+    | ok t |> collect(text: t) |> app/tau_wire:contentfrag(text: t) |> std/io:free(content: t)
+    | wrong-type |> _
+| not-found |> _
+
+tor collect-reasoning-object-text { doc: *koru/yyjson:Doc<open>, rv: *koru/yyjson:Value }
+collect-reasoning-object-text = koru/yyjson:object.get(doc, v: rv, key: "text")
+| found tv |> koru/yyjson:as.string(doc, v: tv)
+    | ok t |> app/tau_wire:reasonfrag(text: t) |> std/io:free(content: t)
+    | wrong-type |> _
+| not-found |> _
+
+tor collect-reasoning-object { doc: *koru/yyjson:Doc<open>, rv: *koru/yyjson:Value }
+collect-reasoning-object = koru/yyjson:object.get(doc, v: rv, key: "content")
+| found cv |> koru/yyjson:as.string(doc, v: cv)
+    | ok t |> app/tau_wire:reasonfrag(text: t) |> std/io:free(content: t)
+    | wrong-type |> collect-reasoning-object-text(doc, rv)
+| not-found |> collect-reasoning-object-text(doc, rv)
+
+tor collect-reasoning-bare { doc: *koru/yyjson:Doc<open>, dv: *koru/yyjson:Value }
+collect-reasoning-bare = koru/yyjson:object.get(doc, v: dv, key: "reasoning")
+| found rv |> koru/yyjson:as.string(doc, v: rv)
+    | ok t |> app/tau_wire:reasonfrag(text: t) |> std/io:free(content: t)
+    | wrong-type |> collect-reasoning-object(doc, rv)
+| not-found |> _
+
+tor collect-delta-reasoning { doc: *koru/yyjson:Doc<open>, dv: *koru/yyjson:Value }
+collect-delta-reasoning = koru/yyjson:object.get(doc, v: dv, key: "reasoning_content")
+| found rv |> koru/yyjson:as.string(doc, v: rv)
+    | ok t |> app/tau_wire:reasonfrag(text: t) |> std/io:free(content: t)
+    | wrong-type |> collect-reasoning-bare(doc, dv)
+| not-found |> collect-reasoning-bare(doc, dv)
+
+tor collect-delta-fields { doc: *koru/yyjson:Doc<open>, dv: *koru/yyjson:Value }
+collect-delta-fields = collect-delta-content(doc, dv) |> collect-delta-reasoning(doc, dv)
+
+// finish_reason rides the choice object, not the delta. Null intermediate
+// values are ignored; the terminal string is copied transport-side because
+// an empty completion with finish_reason=length is a truncation, not an
+// ordinary transient empty.
+tor note-finish-reason { doc: *koru/yyjson:Doc<open>, c0: *koru/yyjson:Value }
+note-finish-reason = koru/yyjson:object.get(doc, v: c0, key: "finish_reason")
+| found fv |> koru/yyjson:as.string(doc, v: fv)
+    | ok t |> app/tau_wire:finish-reason(text: t) |> std/io:free(content: t)
+    | wrong-type |> _
+| not-found |> _
+
 tor handle-delta { payload: string }
 handle-delta = koru/yyjson:parse(text: payload)
 | ok doc |> koru/yyjson:root(doc): r |> note-usage(doc, r) |> note-toolcalls(doc, r) |> koru/yyjson:object.get(doc, v: r, key: "choices")
     | found cs |> koru/yyjson:array.get(doc, v: cs, index: 0)
-        | found c0 |> koru/yyjson:object.get(doc, v: c0, key: "delta")
-            | found dv |> koru/yyjson:object.get(doc, v: dv, key: "content")
-                | found tv |> koru/yyjson:as.string(doc, v: tv)
-                    | ok t |> collect(text: t) |> std/io:free(content: t) |> koru/yyjson:close(doc)
-                    | wrong-type |> koru/yyjson:close(doc)
-                | not-found |> koru/yyjson:close(doc)
+        | found c0 |> note-finish-reason(doc, c0) |> koru/yyjson:object.get(doc, v: c0, key: "delta")
+            | found dv |> collect-delta-fields(doc, dv) |> koru/yyjson:close(doc)
             | not-found |> koru/yyjson:close(doc)
         | out-of-range |> koru/yyjson:close(doc)
     | not-found |> koru/yyjson:close(doc)
 | err _ |> _
 
-// The streaming POST — same shape as live.k's send.
-tor send { req: string }
-send = app/tau_wire:api-url(): u |> app/tau_wire:auth(): auth |> koru/sse:new(): s |> koru/curl:multi.new() |> koru/curl:multi.add.post(url: u, body: req, headers: &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = auth } }) |> koru/curl:multi.start()
+// The streaming POST — one attempt, same shape as live.k's send. The
+// `! finished` arm no longer decides life or death on the spot: it records
+// the status into tau_wire's outcome state, and `send` reads the verdict
+// once the batch has drained — that is what makes a retry possible at all,
+// since the decision has to outlive the attempt that produced it.
+tor send-raw { req: string }
+send-raw = app/tau_wire:api-url(): u |> app/tau_wire:auth(): auth |> app/tau_wire:timeout-ms(): tms |> koru/sse:new(): s |> koru/curl:multi.new() |> koru/curl:multi.add.post(url: u, body: req, headers: &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = auth } }, timeout_ms: tms) |> koru/curl:multi.start()
 | started p |> koru/curl:await(p)
     ! chunk ch |> app/tau_wire:buffer-resp(ch.data) |> koru/sse:feed(s, bytes: ch.data)
         ! data d |> handle-delta(payload: d)
         | ok |> _
-    ! finished r |> koru/curl:status(resp: r): st |> koru/curl:close(resp: r) |> app/tau_wire:transport-check(status: st)
+    ! finished r |> koru/curl:result-code(resp: r): rc |> koru/curl:status(resp: r): st |> koru/curl:close(resp: r) |> app/tau_wire:transport-record(status: st, curlcode: rc)
     | done m |> koru/curl:multi.close(m) |> koru/sse:close(s)
-| failed e |> koru/sse:close(s) |> std/fmt:fmt.blk {
-        transport failed: {{ e.msg:s }}
-    }: m |> app/tau_wire:die(msg: m)
+| failed e |> koru/sse:close(s) |> app/tau_wire:transport-record-failure(e.msg)
+
+// Bounded retry on transient transport failure — at most 3 retries,
+// backoff 2s/5s/10s inside transport-retry, each logged to stderr as
+// `[wire] transport retry N after <reason>`. Transient is exactly: no HTTP
+// response (connection refused/reset/timeout) or 429/500/502/503/504.
+// HTTP 400 and every other deterministic refusal never retry — they ride
+// the fatal arm and die loud with the provider's own error document,
+// unchanged from before. A retried attempt re-fires the identical body:
+// safe because a transient failure means the reply never completed. A
+// status-0 failure means no bytes arrived at all; a mid-stream timeout CAN
+// have collected partial wire text into the reply buffer, so the retry path
+// clears the reply before re-firing — a retried turn is the model's answer
+// whole, never the first attempt's prefix with a second bolted on.
+tor send { req: string }
+send = send-raw(req) |> app/tau_wire:transport-outcome()
+| ok |> _
+| transient reason |> send-retry(req, reason)
+| fatal m |> app/tau_wire:die(msg: m)
+
+// One retry step — sleeps inside transport-retry, then re-fires. Split from
+// `send` so the retry is mutual recursion (send -> send-retry -> send), not
+// a self-tail-call. clear-reply voids whatever partial bytes the failed
+// attempt collected before the re-fire (the wedge shape collects none — the
+// timeout fires before the first response byte — but a mid-stream stall is
+// the same transient class and is not byte-free).
+tor send-retry { req: string, reason: string<*> }
+send-retry = app/tau_wire:transport-retry(reason)
+| wait |> clear-reply() |> send(req)
+| over m |> app/tau_wire:die(msg: m)
 
 // Fold the init's policy into the system suffix `ask` renders. The
 // policy is the domain's law — every action judged against these rules,
@@ -186,7 +258,7 @@ tor afford-note { br: *std/bridge:Bridge<session> } -> string
 afford-note = std/bridge:affordances(br)
 | ok af |> std/fmt:fmt.blk {
 
-CALLABLE NOW — handles you hold and verbs legal this turn. Phantom args take the binding name (rN), never the id string.
+CALLABLE NOW — handles you hold and verbs legal this turn. Phantom args take the reference spelling shown as bound/you-hold (synthetic minted names like get_reservation_details_XEHM4B, or an arm alias), never the id string or JSON content.
 
 {{ af:s }}
 }: an -> an
@@ -225,12 +297,32 @@ ask = std/store:query(transcript)
             | failed m |> app/tau_wire:die(msg: m)
     | not-found s2 |> app/tau_wire:die(msg: s2)
 
-// Append a chat message to the transcript.
+// Append a chat message to the transcript. The transcript is memory only:
+// guide triggering and dedup live outside the interpreter shell, in the
+// marshal-side guide engine. Nothing in this loop scans prose for doctrine.
 tor observe { role: string, text: string<*> }
 observe = std/store:query(transcript)
 ! query h |> headless/wire:msg(role, content: text): m |> std/string:append(s: h, text: m)
     | ok |> _
     | err e |> app/tau_wire:die(msg: e)
+
+// Drain rendered injections the guide engine answered with at a checkpoint.
+// Each payload is already the exact user-role context entry; the shell only
+// places it, it does not know which key or template produced it.
+tor drain-injected-guides {}
+| again
+| stop
+
+drain-injected-guides = app/tau_wire:take-injected-guide()
+| some text |> observe(role: "user", text) |> drain-injected-guides()
+    | again => again
+    | stop => stop
+| none => stop
+
+tor drain-injected {}
+drain-injected = drain-injected-guides()
+| again |> _
+| stop |> _
 
 tor observe-human { text: string<*> }
 observe-human = std/fmt:fmt.blk {
@@ -289,7 +381,10 @@ run-capped = app/tau_wire:item-cap(source, max: 128)
 | over _ => exhausted { used: 0, last_event: "turn item cap exceeded", handles: 0 }
 
 tor act { br: *std/bridge:Bridge<session>, source: string<*> }
-act = observe(role: "assistant", text: source) |> run-capped(br, source)
+act = observe(role: "assistant", text: source)
+    |> app/tau_wire:guide-checkpoint-assistant(text: source)
+    |> drain-injected()
+    |> run-capped(br, source)
 | result r |> app/tau_wire:result-verdict(r.bound)
     | empty |> observe-watch() |> observe-notes()
         |> app/tau_wire:count-out(kind: "result")
@@ -367,42 +462,25 @@ act = observe(role: "assistant", text: source) |> run-capped(br, source)
     |> observe(role: "user", text: m)
     |> app/tau_wire:count-rejection(kind: "scope-not-found")
 
-// The loop's analysis step — the redesign's core. After the interpreter
-// returns, the loop (not the runtime) drains the run's transition keys,
-// looks each up in std/guides, and DECIDES what enters context: a key
-// already in the ledger is skipped, a new key's teaching is observed into
-// the transcript as the loop's own visible act and receipted beside the
-// call records. Nothing is injected automatically, anywhere.
-tor consider-key { key: string }
-consider-key = std/store:query(guide_seen)
-! query m |> std/string-map:contains(m, k: key)
-    | yes |> _
-    | no |> std/guides:lookup(key)
-        | guide g |> std/string-map:set(m, k: key, v: 1)
-            |> inject-guide(key, text: g)
-        | not-found |> _
+// The live-state footer — the bridge renders the full surface after every
+// act, then tau_wire's cadence split decides what enters the transcript:
+// open obligations every time; possession/callable vocabulary only on the
+// dense/sparse/on-change cadence. Dynamic state belongs in the stream where
+// it changes, not in the system message where it busts prompt-prefix cache.
+tor afford-footer { br: *std/bridge:Bridge<session>, afford: string }
+afford-footer = app/tau_wire:cadence-affordances(afford): foot |> observe(role: "user", text: foot)
 
-tor inject-guide { key: string, text: string<*> }
-inject-guide = std/fmt:fmt.blk {
-domain reference — {{ key:s }}:
-{{ text:s }}
-    }: m |> observe(role: "user", text: m)
-        |> app/tau_wire:write-injection(key, text)
-    | written |> _
-    | skipped |> _
-    | failed e |> _
-
-// The live-state footer — what you hold and what is callable now,
-// rendered by the bridge and observed as the loop's own message after
-// every act. Dynamic state belongs in the stream where it changes, not
-// in the system message where it busts the prompt-prefix cache and
-// contradicts the static vocabulary.
-tor afford-footer { br: *std/bridge:Bridge<session> }
-afford-footer = afford-note(br): an |> observe(role: "user", text: an)
-
-tor analyze-transitions { br: *std/bridge:Bridge<session> }
-analyze-transitions = std/bridge:transitions(br): keys |> for(0..keys.len)
-    ! each i |> consider-key(key: keys[i])
+// Finish one model wire execution: drain observability, emit the structured
+// post-interpreter context (transition keys + live obligation/affordance
+// state), place whatever rendered injections the external guide engine
+// returned, then render the ordinary affordance footer. The shell reports;
+// the guide engine decides.
+tor finish-act { br: *std/bridge:Bridge<session>, origin: string }
+finish-act = drain-calls(br, origin)
+    |> afford-note(br): an
+    |> app/tau_wire:guide-checkpoint-turn(br, afford: an)
+    |> drain-injected()
+    |> afford-footer(br, afford: an)
 
 // The toolcall reply's accumulated args text is `{"program": "<wire>"}` —
 // the program string is the wire source. A missing/unparseable program is
@@ -410,25 +488,25 @@ analyze-transitions = std/bridge:transitions(br): keys |> for(0..keys.len)
 tor drive { br: *std/bridge:Bridge<session> }
 drive = app/tau_wire:channel()
 | content |> std/store:query(reply)
-    ! query buf |> std/string:len(s: buf): n |> app/tau_wire:blank(n)
+    ! query buf |> std/fmt:fmt.blk {
+        {{ buf:S }}
+    }: assembled
+        |> app/tau_wire:reasoning-fold(content: assembled)
         | empty |> app/tau_wire:write-response(text: "")
             | written |> empty-reply()
             | skipped |> empty-reply()
             | failed m |> empty-reply()
-        | wire |> std/fmt:fmt.blk {
-            {{ buf:S }}
-        }: raw
-            |> std/io:eprint.ln("  wire> {{ raw:s }}")
+        | wire raw |> std/io:eprint.ln("  wire> {{ raw:s }}")
             |> app/tau_wire:write-response(text: raw)
-            | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
-            | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
-            | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
+            | written |> act(br, source: raw) |> finish-act(br, origin: "model")
+            | skipped |> act(br, source: raw) |> finish-act(br, origin: "model")
+            | failed m |> act(br, source: raw) |> finish-act(br, origin: "model")
 | toolcall |> app/tau_wire:tooltake()
     | programs raw |> std/io:eprint.ln("  wire> {{ raw:s }}")
         |> app/tau_wire:write-response(text: raw)
-        | written |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
-        | skipped |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
-        | failed m |> act(br, source: raw) |> drain-calls(br, origin: "model") |> analyze-transitions(br) |> afford-footer(br)
+        | written |> act(br, source: raw) |> finish-act(br, origin: "model")
+        | skipped |> act(br, source: raw) |> finish-act(br, origin: "model")
+        | failed m |> act(br, source: raw) |> finish-act(br, origin: "model")
     | none |> no-program()
 
 // Zero bytes reached the wire — not a refused program, a silent turn.
@@ -436,7 +514,7 @@ drive = app/tau_wire:channel()
 // e.g. a reasoning model muted by effort:none), and the strike lands under
 // its own kind so session.json separates silence from malformed wire.
 tor empty-reply {}
-empty-reply = observe(role: "user", text: "your reply carried no wire — emit wire text: `say(text: ...)` reaches the user, `note(text: ...)` thinks, `verb(field: ...)` calls; `vocabulary()` lists every verb")
+empty-reply = observe(role: "user", text: "your reply carried no wire — emit declared wire: one invocation per line; `vocabulary()` lists every callable verb")
     |> app/tau_wire:count-rejection(kind: "empty")
 
 // The toolcall reply carried no koru program — a rejected turn, observed
@@ -452,7 +530,10 @@ tor drain {}
 | stop
 
 drain = app/tau_wire:take-pending()
-| some u |> observe-human(text: u) |> drain()
+| some u |> observe-human(text: u)
+    |> app/tau_wire:guide-checkpoint-user(text: u)
+    |> drain-injected()
+    |> drain()
     | again => again
     | stop => stop
 | none |> app/tau_wire:saw-eof()
@@ -479,7 +560,7 @@ loop = clear-reply()
             | stop |> app/tau_wire:session-end() |> std/io:eprint.ln("--- eof, session ends")
             | again |> app/tau_wire:bump-fail(n: silents, bound)
                 | edge nf |> std/fmt:fmt.blk {
-                    observer: {{ nf:d }} consecutive replies reached nobody. Answer with note(text: ...) or say(text: ...) — `vocabulary()` lists every verb. In one line: what are you waiting for?
+                    observer: {{ nf:d }} consecutive replies reached nobody. Answer with declared wire — `vocabulary()` lists every callable verb. In one line: what are you waiting for?
                 }: m |> observe(role: "user", text: m)
                     |> loop(br, model, max_tokens, temperature, bound, fails, silents: nf)
                 | retry nf |> loop(br, model, max_tokens, temperature, bound, fails, silents: nf)
@@ -488,7 +569,7 @@ loop = clear-reply()
         | yes |> app/tau_wire:session-end()
         | no |> app/tau_wire:bump-fail(n: fails, bound)
             | edge nf |> std/fmt:fmt.blk {
-                observer: {{ nf:d }} consecutive refused replies. Answer with note(text: ...) or say(text: ...) — `vocabulary()` lists every verb. In one line: what were you trying to do?
+                observer: {{ nf:d }} consecutive refused replies. Answer with declared wire — `vocabulary()` lists every callable verb. In one line: what were you trying to do?
             }: m |> observe(role: "user", text: m)
                 |> loop(br, model, max_tokens, temperature, bound, fails: nf, silents: 0)
             | retry nf |> loop(br, model, max_tokens, temperature, bound, fails: nf, silents: 0)
@@ -496,7 +577,7 @@ loop = clear-reply()
 
 tor clear-reply {}
 clear-reply = std/store:query(reply)
-! query buf |> std/string:clear(s: buf) |> app/tau_wire:emitted-clear()
+! query buf |> std/string:clear(s: buf) |> app/tau_wire:emitted-clear() |> app/tau_wire:reasoning-clear() |> app/tau_wire:completion-clear()
 
 // Boot: the system message never enters the transcript — `ask` splices a
 // fresh `sysdoc` render ahead of the history on every turn, so the
@@ -508,7 +589,10 @@ tor boot { br: *std/bridge:Bridge<session>, model: string, max_tokens: u32, temp
 boot = app/tau_wire:inbound()
 | init p |> policy-note(text: p)
     |> app/tau_wire:inbound()
-    | user u |> observe-human(text: u) |> app/tau_wire:auth-ensure()
+    | user u |> observe-human(text: u)
+        |> app/tau_wire:guide-checkpoint-user(text: u)
+        |> drain-injected()
+        |> app/tau_wire:auth-ensure()
         | ok |> loop(br, model, max_tokens, temperature, bound, fails: 0, silents: 0)
         | failed m |> app/tau_wire:die(msg: m)
     | init _ | app/tau_wire:die(msg: "second init line")
@@ -541,17 +625,19 @@ std/string:from-page(text: "")
     | full f |> std/string:free(s: f)
 | err e |> app/tau_wire:die(msg: e)
 
-std/string-map:new()
-| map gm |> std/store:insert(guide_seen) { gm }
-    | row _ |> _
-    | full f |> std/string-map:free(m: f)
-| err e |> app/tau_wire:die(msg: e)
+// Decision-time verb glosses are surface self-description, not injected
+// doctrine: they remain wire-side. This boot-time lookup both pins that the
+// say gloss exists and materializes std/guides for the vocabulary renderer.
+std/guides:lookup(key: "say")
+| guide _ |> _
+| not-found |> app/tau_wire:die(msg: "decision-time guide metadata missing: say")
 
 app/tau_wire:scope-name(): sc
 |> app/corpus_env:env-or(key: "KOPIUM_WORLD", fallback: ""): w
 |> [with]std/bridge:create(id: "tau-agent", scope: sc, introspection: true, world: w): br
+|> app/tau_wire:guide-bridge(br)
 |> app/tau_wire:model-name(): m
 |> app/tau_wire:record-says(on: true)
 |> app/tau_wire:record-notes(on: true)
 |> app/tau_wire:record-watch(on: true)
-|> boot(br, model: m, max_tokens: 16384, temperature: "0", bound: 10)
+|> boot(br, model: m, max_tokens: 800, temperature: "0", bound: 10)

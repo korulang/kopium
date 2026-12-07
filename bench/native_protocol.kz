@@ -8,12 +8,13 @@
 //   held/payment-failed/refused, booked/declined/unavailable,
 //   cancelled/ineligible/already-cancelled, updated/payment-failed/refused.
 //   `error` is residual transport only.
-//   `!` marks real commitments ONLY: <held!> is the sole obligation.
-//   found/chosen/user-known/reservation-known are typed borrows —
-//   forgery-proof, discharge-free. No drop-* verbs: non-commitment
-//   handles owe nothing; staleness is ambient.
+//   `!` marks real commitments: <held!> pending bookings and
+//   <reservation-open!> agenda threads. found/chosen/user-known are typed
+//   borrows — forgery-proof, discharge-free. reservation-open has two
+//   discharge paths: cancel-reservation outright, or resolve for survivors.
 
 ~import std/runtime
+~import std/guides
 ~import app/tau_wire
 
 const std = @import("std");
@@ -213,6 +214,42 @@ fn __emptyResult(s: []const u8) bool {
     return .{ .value = __r.content };
 }
 
+
+// ============================================================================
+// SELECTION ACCUMULATOR — sequential selects compose one chosen collection.
+// A direct/onestop search is one-way, so a round trip can never live inside
+// one found-set. The collection therefore lives across select dispatches:
+// the first successful select starts it, the next successful select appends
+// the leg(s) it validated, and the second chosen payload is the complete
+// replacement list update-reservation-flights (or hold) consumes. Consumption
+// of the current accumulated payload resets the lane so an unrelated later
+// selection starts clean; a miss never touches it. Handles already minted
+// stay immutable — the SECOND select's chosen handle is the accumulated one.
+// ============================================================================
+var selection_legs = std.ArrayList(u8){ .items = &.{}, .capacity = 0 };
+var selection_origin = std.ArrayList(u8){ .items = &.{}, .capacity = 0 };
+var selection_destination = std.ArrayList(u8){ .items = &.{}, .capacity = 0 };
+var selection_has = false;
+
+fn __resetSelection() void {
+    selection_legs.clearRetainingCapacity();
+    selection_origin.clearRetainingCapacity();
+    selection_destination.clearRetainingCapacity();
+    selection_has = false;
+}
+
+fn __selectionJson() []const u8 {
+    if (!selection_has) return "";
+    return std.fmt.allocPrint(std.heap.page_allocator,
+        "{{\"flights\": [{s}], \"origin\": \"{s}\", \"destination\": \"{s}\"}}",
+        .{ selection_legs.items, selection_origin.items, selection_destination.items }) catch @panic("kopium: select accumulation OOM");
+}
+
+fn __consumeSelectionIfCurrent(flights: []const u8) void {
+    if (!selection_has) return;
+    if (std.mem.eql(u8, flights, __selectionJson())) __resetSelection();
+}
+
 // ============================================================================
 // THE TYPED SPINE — select / hold / release / confirm
 // ============================================================================
@@ -289,10 +326,29 @@ fn __emptyResult(s: []const u8) bool {
         return .{ .miss = std.fmt.allocPrint(std.heap.page_allocator,
             "no flight '{s}' in that result — select may only name what a search minted", .{flight_number}) catch "no such flight in the held result" };
     }
-    const out = std.fmt.allocPrint(std.heap.page_allocator,
-        "{{\"flights\": [{s}], \"origin\": \"{s}\", \"destination\": \"{s}\"}}",
-        .{ legs.items, origin, destination }) catch @panic("kopium: select result OOM");
-    return .{ .chosen = out };
+
+    // The second leg of a round trip cannot come from the first leg's
+    // one-way found-set: same-direction accumulation is the amputation shape
+    // wearing accumulation clothes. Refuse it before it can enter the list.
+    if (selection_has and
+        std.mem.eql(u8, origin, selection_origin.items) and
+        std.mem.eql(u8, destination, selection_destination.items)) {
+        return .{ .miss = "that select repeats the first direction — search the return direction and select the opposite-direction leg" };
+    }
+
+    // Accumulate, never replace: the second validated select is the handle
+    // that carries both directions. Origin/destination describe the first
+    // leg's journey endpoints; update-reservation-flights reads only the
+    // flights list, while a round-trip hold's endpoints are those same two.
+    if (!selection_has) {
+        selection_origin.appendSlice(std.heap.page_allocator, origin) catch @panic("kopium: select accumulation OOM");
+        selection_destination.appendSlice(std.heap.page_allocator, destination) catch @panic("kopium: select accumulation OOM");
+    } else {
+        selection_legs.append(std.heap.page_allocator, ',') catch @panic("kopium: select accumulation OOM");
+    }
+    selection_legs.appendSlice(std.heap.page_allocator, legs.items) catch @panic("kopium: select accumulation OOM");
+    selection_has = true;
+    return .{ .chosen = __selectionJson() };
 }
 
 // hold gathers everything book_reservation needs into ONE pending
@@ -359,6 +415,7 @@ fn __emptyResult(s: []const u8) bool {
     const args = std.fmt.allocPrint(std.heap.page_allocator,
         "{{\"user_id\": \"{s}\", \"origin\": \"{s}\", \"destination\": \"{s}\", \"flight_type\": \"{s}\", \"cabin\": \"{s}\", \"flights\": {s}, \"passengers\": {s}, \"payment_methods\": [{{\"payment_id\": \"{s}\", \"amount\": {d}}}], \"total_baggages\": {d}, \"nonfree_baggages\": {d}, \"insurance\": \"{s}\"}}",
         .{ uid_v, o_v, d_v, ft_v, cab_v, legs_raw[0..legs_len], passengers, pid_v, amount, total_baggages, nonfree_baggages, ins_v }) catch @panic("kopium: hold args OOM");
+    __consumeSelectionIfCurrent(flights);
     return .{ .held = args };
 }
 
@@ -368,6 +425,19 @@ fn __emptyResult(s: []const u8) bool {
 ~proc release|zig {
     _ = held;
     return "released — the booking was not placed";
+}
+
+
+// resolve — survivor-only agenda closure, pure wire-internal: no callIO,
+// nothing reaches the env. The discharge itself is the interpreter's
+// custody bookkeeping; this proc only answers, echoing the resolution so
+// the closure lands in the turn's record. Modeled on release: the
+// resource work already happened elsewhere (update or a plain answer),
+// or no mutation was owed; this retires the still-open thread.
+~proc resolve|zig {
+    _ = reservation;
+    return std.fmt.allocPrint(std.heap.page_allocator,
+        "resolved — the thread is closed: {s}", .{resolution}) catch "resolved — the thread is closed";
 }
 
 
@@ -385,7 +455,7 @@ fn __emptyResult(s: []const u8) bool {
 }
 
 // ============================================================================
-// RESERVATION LIFECYCLE — borrow the minted record, extract the real id
+// RESERVATION LIFECYCLE — borrow or consume the minted record, extract the real id
 // ============================================================================
 
 
@@ -438,6 +508,7 @@ fn __emptyResult(s: []const u8) bool {
     const args = std.fmt.allocPrint(std.heap.page_allocator,
         "{{\"reservation_id\": \"{s}\", \"cabin\": \"{s}\", \"flights\": {s}, \"payment_id\": \"{s}\"}}",
         .{ rid_v, cab_v, legs_raw[0..legs_len], pid_v }) catch @panic("kopium: update_reservation_flights args OOM");
+    __consumeSelectionIfCurrent(flights);
     const __r = @import("root").koru_app.koru_tau_wire.callIO("update_reservation_flights", args);
     if (__r.err) {
         const c = __r.content;

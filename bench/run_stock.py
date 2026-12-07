@@ -22,10 +22,12 @@ def main() -> None:
                      llm=llm, llm_args={"reasoning_effort": "none"})
     user = build_user("user_simulator", env, task, llm=llm)
     orch = Orchestrator(domain="airline", agent=agent, user=user,
-                        environment=env, task=task, max_steps=40,
+                        environment=env, task=task, max_steps=100,
                         max_errors=5, seed=42)
     res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
+    termination = str(getattr(res, "termination_reason", None) or orch.termination_reason)
     print("=" * 60)
+    print(f"TERMINATION: {termination}  (steps {orch.step_count}/{orch.max_steps})")
     print(f"reward : {res.reward_info.reward}")
     print(f"db_check: {res.reward_info.db_check}")
     print("trajectory:")

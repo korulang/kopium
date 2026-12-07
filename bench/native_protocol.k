@@ -2,8 +2,11 @@
 // Pure Koru (.k): no host lines. Proc bodies live in native_protocol.kz;
 // the contract the model learns lives here.
 //
-// `!` marks the one real commitment — <held!>. Everything else is
-// typed data: borrow-checked, discharge-free.
+// `!` marks the real commitments — <held!> the pending booking,
+// <reservation-open!> the open thread with the user (minted per
+// get-reservation-details fetch, discharged by `cancel-reservation`
+// or by `resolve` when the reservation survives).
+// Everything else is typed data: borrow-checked, discharge-free.
 
 import std/runtime
 import std/guides
@@ -54,8 +57,13 @@ pub tor get-user-details { user_id: string }
 | missing string
 | error string
 
+// `found` mints the reservation-open OBLIGATION (Lars-ruled 2026-11-29):
+// the open thread with the user, one per issuance — a re-fetch is a new
+// numbered binding carrying its own. Two discharge paths exist:
+// cancel-reservation finishes the business outright; resolve closes a
+// surviving reservation explicitly when nothing more is owed.
 pub tor get-reservation-details { reservation_id: string }
-| found string<reservation-known>
+| found string<reservation-open!>
 | missing string
 | error string
 
@@ -91,7 +99,7 @@ pub tor hold {
 pub tor release { held: string<!held> } -> string
 
 pub tor confirm { held: string<!held> }
-| booked string<reservation-known>
+| booked string<reservation-open>
 | declined string
 | unavailable string
 | error string
@@ -100,14 +108,14 @@ pub tor confirm { held: string<!held> }
 // MUTATIONS — borrow the reservation handle; the env-vended id comes
 // out of the handle, so a fabricated reservation_id is a wire refusal.
 // ------------------------------------------------------------------
-pub tor cancel-reservation { reservation: string<reservation-known> }
+pub tor cancel-reservation { reservation: string<!reservation-open> }
 | cancelled string
 | ineligible string
 | already-cancelled string
 | error string
 
 pub tor update-reservation-flights {
-    reservation: string<reservation-known>,
+    reservation: string<reservation-open>,
     flights: string<chosen>,
     cabin: string,
     payment_id: string,
@@ -118,7 +126,7 @@ pub tor update-reservation-flights {
 | error string
 
 pub tor update-reservation-baggages {
-    reservation: string<reservation-known>,
+    reservation: string<reservation-open>,
     total_baggages: i64,
     nonfree_baggages: i64,
     payment_id: string,
@@ -129,13 +137,24 @@ pub tor update-reservation-baggages {
 | error string
 
 pub tor update-reservation-passengers {
-    reservation: string<reservation-known>,
+    reservation: string<reservation-open>,
     passengers: string,
 }
 | updated string
 | payment-failed string
 | refused string
 | error string
+
+// ------------------------------------------------------------------
+// AGENDA CLOSURE — resolve is the survivor-only discharge path for the
+// reservation-open obligation a get-reservation-details fetch mints.
+// Pure wire-internal: no env backing, nothing reaches the database.
+// cancel-reservation is the other discharge path and finishes cancelled
+// business outright; resolve exists for reservations still alive when
+// the thread ends. `resolution` carries how the thread resolved (one
+// line — "kept as-is", "updated to business", "answered, nothing owed").
+// ------------------------------------------------------------------
+pub tor resolve { reservation: string<!reservation-open>, resolution: string } -> string
 
 pub tor send-certificate { user: string<user-known>, amount: i64 }
 | sent string
@@ -174,6 +193,7 @@ std/runtime:register(scope: "airline-native") {
     hold(2)
     release(1)
     confirm(10)
+    resolve(1)
     cancel-reservation(10)
     update-reservation-flights(10)
     update-reservation-baggages(10)

@@ -22,6 +22,8 @@ import sys
 from pathlib import Path
 
 from tau2.orchestrator.orchestrator import Orchestrator
+from kopium_orchestrator import KopiumOrchestrator
+from tau2.config import DEFAULT_MAX_ERRORS
 from tau2.runner import build_environment, build_user, get_tasks, run_simulation
 from tau2.evaluator.evaluator import EvaluationType
 
@@ -37,7 +39,7 @@ def main() -> None:
     llm = "unset/no-default-model"
     if "--llm" in sys.argv:
         llm = sys.argv[sys.argv.index("--llm") + 1]
-    llm = guard_llm(llm)
+    llm = guard_llm(llm, role="user")
     # --agent-llm names the model the Koru agent binary sends in its request
     # (KOPIUM_MODEL); --llm stays the tau2 user-sim's litellm slug. They
     # differ for local endpoints: ollama wants the bare name agent-side and
@@ -113,23 +115,37 @@ def main() -> None:
     print()
 
     user = build_user("user_simulator", env, task, llm=llm)
-    orch = Orchestrator(
+    orch = KopiumOrchestrator(
         domain="airline",
         agent=agent,
         user=user,
         environment=env,
         task=task,
-        max_steps=40,
-        max_errors=5,
+        # tau2's own constructor default is max_steps=100 — the old harness-local
+        # 40 killed healthy runs mid-arc and, because termination_reason was never
+        # recorded, the corpse read as a user-stop. (Note: tau2.config's
+        # DEFAULT_MAX_STEPS is 200 and run_compare.py uses that; this runner
+        # follows the Orchestrator constructor default per commission.)
+        max_steps=100,
+        max_errors=DEFAULT_MAX_ERRORS,
         seed=42,
     )
     res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
 
+    termination = str(
+        getattr(res, "termination_reason", None) or orch.termination_reason
+    )
+    receipt["termination_reason"] = termination
+    receipt["step_count"] = orch.step_count
+    receipt["max_steps"] = orch.max_steps
     receipt["reward"] = res.reward_info.reward
     receipt["db_check"] = str(res.reward_info.db_check)
     (run_dir / "receipt.json").write_text(json.dumps(receipt, indent=1))
 
     print("=" * 60)
+    print(f"TERMINATION: {termination}  (steps {orch.step_count}/{orch.max_steps})")
+    if termination.endswith("MAX_STEPS") or termination == "None":
+        print("  !! run did not end by anyone's choice — treat the trajectory as truncated, not finished")
     print(f"reward     : {res.reward_info.reward}")
     print(f"db_check   : {res.reward_info.db_check}")
     print(f"comm_checks: {getattr(res.reward_info, 'communicate_checks', None)}")

@@ -31,11 +31,13 @@ def main() -> None:
         user=user,
         environment=env,
         task=task,
-        max_steps=40,
+        max_steps=100,
         max_errors=5,
         seed=42,
     )
     res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
+    termination = str(getattr(res, "termination_reason", None) or orch.termination_reason)
+    print(f"TERMINATION: {termination}  (steps {orch.step_count}/{orch.max_steps})")
     print(f"stock LLMAgent reward: {res.reward_info.reward}")
     print(f"db: {res.reward_info.db_check}")
     print(f"calls: {agent.call_count if hasattr(agent, 'call_count') else 'n/a'}")
