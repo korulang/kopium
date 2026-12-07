@@ -8,6 +8,8 @@ cannot be answered from the receipts, the line says UNVERIFIABLE —
 never silent. Add new checks here when a failure class is discovered;
 never autopsy ad-hoc again.
 """
+import contextlib
+import io
 import json
 import glob
 import os
@@ -19,9 +21,8 @@ def section(title):
     print(f"\n== {title}")
 
 
-def main():
-    run = sys.argv[1].rstrip("/")
-    log = sys.argv[2] if len(sys.argv) > 2 else None
+def autopsy(run, log=None):
+    run = str(run).rstrip("/")
     receipts = os.path.join(run, "receipts")
     logtext = open(log).read() if log and os.path.exists(log) else ""
 
@@ -315,6 +316,40 @@ def main():
                 print("  !! >0.90 — prompts are near-identical turn to turn; repetition dominates")
     else:
         print("  insufficient calls — UNVERIFIABLE")
+
+
+def fire(run_dir, log=None):
+    """Run the instrument on a run dir — the automatic end-of-run path.
+
+    Output is echoed to stdout AND kept at <run_dir>/autopsy.txt so the
+    fired report survives the terminal. An autopsy crash is reported on
+    stderr, never raised: the instrument must not mask the run's own
+    outcome (or its exception) — but it also never fails silently.
+    """
+    run_dir = str(run_dir).rstrip("/")
+    buf = io.StringIO()
+    err = None
+    try:
+        with contextlib.redirect_stdout(buf):
+            autopsy(run_dir, log)
+    except Exception as e:  # noqa: BLE001 — reported below, not raised
+        err = e
+        buf.write(f"\n!! autopsy crashed: {type(e).__name__}: {e}\n")
+    out = buf.getvalue()
+    sys.stdout.write(out)
+    sys.stdout.flush()
+    try:
+        with open(os.path.join(run_dir, "autopsy.txt"), "w") as f:
+            f.write(out)
+    except OSError as e:
+        print(f"!! autopsy.txt not written to {run_dir}: {e}", file=sys.stderr)
+    if err is not None:
+        print(f"!! autopsy failed: {type(err).__name__}: {err}", file=sys.stderr)
+
+
+def main():
+    autopsy(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
+
 
 if __name__ == "__main__":
     main()

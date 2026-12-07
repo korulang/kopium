@@ -44,7 +44,9 @@ from tau2.utils.llm_utils import get_token_usage
 from kopium_agent import KopiumAgent
 
 from model_guard import guard_llm
+import autopsy
 import check_spend
+from run_state import write_trajectory, write_exception
 
 HERE = Path(__file__).parent
 # Model for all three roles (koru agent, stock agent, user sim) — same-model
@@ -222,7 +224,27 @@ def run_one(agent_cls, task, domain, gate=None, receipt_dir=None, eval_path=None
         seed=42,
     )
     t0 = time.monotonic()
-    res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
+    try:
+        res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
+    except BaseException as e:
+        # Mid-run death: preserve what exists in this task's run dir —
+        # partial trajectory, a partial eval.json, the exception's own
+        # account — fire the autopsy, then let the error reach the
+        # caller's error row exactly as before.
+        if eval_path is not None:
+            run_dir = Path(eval_path).parent
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_trajectory(run_dir / "trajectory.txt", orch.get_messages())
+            write_exception(run_dir, e)
+            Path(eval_path).write_text(json.dumps({
+                "error": f"{type(e).__name__}: {e}",
+                "termination_reason": "EXCEPTION",
+                "step_count": orch.step_count,
+                "max_steps": orch.max_steps,
+            }, indent=2))
+            print(f"    RUN DIED: {type(e).__name__}: {e} — partial state in {run_dir}", flush=True)
+            autopsy.fire(run_dir)
+        raise
     wall_s = time.monotonic() - t0
     termination = str(getattr(res, "termination_reason", None) or orch.termination_reason)
     print(f"    TERMINATION: {termination}  (steps {orch.step_count}/{orch.max_steps})", flush=True)
@@ -233,6 +255,7 @@ def run_one(agent_cls, task, domain, gate=None, receipt_dir=None, eval_path=None
         eval_payload["step_count"] = orch.step_count
         eval_payload["max_steps"] = orch.max_steps
         Path(eval_path).write_text(json.dumps(eval_payload, indent=2))
+        write_trajectory(Path(eval_path).parent / "trajectory.txt", res.messages)
     r = res.reward_info
     db = getattr(r, "db_check", None)
     dbok = bool(db and db.db_match) if db else None

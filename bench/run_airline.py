@@ -29,9 +29,14 @@ from tau2.evaluator.evaluator import EvaluationType
 
 from kopium_agent import KopiumAgent
 from model_guard import guard_llm
+import autopsy
+from run_state import traj_lines, write_trajectory, write_exception
 
 HERE = Path(__file__).parent
-AGENT_BIN = HERE / "tau-agent-binary"
+# KOPIUM_GATE overrides the agent binary — same escape hatch run_compare
+# already carries, so offline death-path smokes can point at a fixture
+# gate without rebuilding tau-agent-binary.
+AGENT_BIN = Path(os.environ.get("KOPIUM_GATE", HERE / "tau-agent-binary"))
 
 
 def main() -> None:
@@ -130,7 +135,24 @@ def main() -> None:
         max_errors=DEFAULT_MAX_ERRORS,
         seed=42,
     )
-    res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
+    try:
+        res = run_simulation(orch, evaluation_type=EvaluationType.ALL)
+    except BaseException as e:
+        # Mid-run death: the run dir must still carry what exists — the
+        # partial trajectory, the exception's own account, an updated
+        # receipt, and the fired autopsy — before the error propagates.
+        write_trajectory(run_dir / "trajectory.txt", orch.get_messages())
+        receipt["termination_reason"] = "EXCEPTION"
+        receipt["error"] = f"{type(e).__name__}: {e}"
+        receipt["step_count"] = orch.step_count
+        receipt["max_steps"] = orch.max_steps
+        receipt["agent_calls"] = agent.call_count
+        (run_dir / "receipt.json").write_text(json.dumps(receipt, indent=1))
+        write_exception(run_dir, e)
+        print(f"\nRUN DIED: {type(e).__name__}: {e}", flush=True)
+        print(f"partial trajectory + receipt preserved in {run_dir}", flush=True)
+        autopsy.fire(run_dir)
+        raise
 
     termination = str(
         getattr(res, "termination_reason", None) or orch.termination_reason
@@ -153,20 +175,11 @@ def main() -> None:
     print(f"agent calls: {agent.call_count}")
     print()
     print("trajectory:")
-    traj_lines = []
-    for i, m in enumerate(res.messages):
-        tcs = getattr(m, "tool_calls", None) or []
-        if tcs:
-            for tc in tcs:
-                line = f"  [{i}] TOOL {tc.name}({tc.arguments})"
-                print(line)
-                traj_lines.append(line)
-            continue
-        c = (str(m.content) or "")[:160]
-        line = f"  [{i}] {type(m).__name__}: {c}"
+    traj = traj_lines(res.messages)
+    for line in traj:
         print(line)
-        traj_lines.append(line)
-    (run_dir / "trajectory.txt").write_text("\n".join(traj_lines) + "\n")
+    write_trajectory(run_dir / "trajectory.txt", res.messages)
+    autopsy.fire(run_dir)
     print(f"\nrun dir   : {run_dir}")
 
 
