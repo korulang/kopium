@@ -39,6 +39,8 @@ probe_affordances.txt
 probe_opaque_1.txt
 probe_opaque_2.txt
 probe-headed.txt
+bench/probe-*.bin
+bench/*.bak
 # the frag experiment runner
 bench/experiment-logs/
 exp-*.txt
