@@ -385,6 +385,17 @@ reopens a SPEC ruling. **RULED** entries are Lars's, made in the thread;
   agreement while contents stay opaque. Opacity is total except for the
   type: an Aburo program can bind, pass, and serialize a ref, and
   nothing else; every real operation on a ref is a bridge dispatch.
+- **R6.9 The full type lives in the bridge; wrong-state use is a
+  bridge-reported runtime failure — RULED.** A ref's type is base type
+  *plus* live custody/obligation state — the completeness that makes
+  passing a reference in the wrong obligation state detectable. That
+  completeness is bridge contract machinery, not Aburo surface syntax:
+  Aburo needs no phantom annotations to be safe. A wrong-state dispatch
+  surfaces as a runtime failure reported by the resource bridge —
+  machine-inspectable evidence, same channel as every other custody
+  violation (§2.3). This is the enforcement division: the bridge knows
+  the full type; Aburo only ever sees the base type plus whatever the
+  bridge chooses to report.
 
 **Considered and rejected:** a per-scope static check that every minted
 obligation has ≥1 discharger. False invariant under §6.4 shared bridges —
