@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "agnost-ai": {
+      "source": "AgnostAI/skills",
+      "sourceType": "github",
+      "skillPath": "skills/agnost-ai/SKILL.md",
+      "computedHash": "28a1e5565ef4ecd7a961b58969831639369d5a9f871312dc665bb07b897e237c"
+    }
+  }
+}
