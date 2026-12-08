@@ -323,6 +323,65 @@ does not. A rung that is not listed is not a rung.
   are measured in kopium's frame and survive as constraints on any runtime,
   Aburo included.
 
+## 6. Addendum — obligation/custody rulings, 2026-12-08 thread
+
+Rulings from a design thread on exchanging the current implementation for
+an Aburo-driven one. Each entry marks what it extends; nothing here
+reopens a SPEC ruling. **RULED** entries are Lars's, made in the thread;
+**PROPOSED** entries are the agent's steelman awaiting his confirmation.
+
+- **R6.1 Custody lives in the bridge, full stop — RULED (reconfirms
+  SPEC §1.2/§2.3 for kopium).** Aburo cannot mint resources or spell
+  obligations; all obligation enforcement is bridge-side contract metadata
+  derived from Koru declarations. For kopium this means the airline
+  obligations (`held`, `reservation-open`, `resolve`) re-home as resource
+  contracts on the scope's capability tors — no Aburo surface syntax is
+  owed, and none should be added.
+- **R6.2 Explicit runtime-scoped discharge — RULED (new bridge
+  capability).** The bridge must expose a verb that drains every resource
+  activation minted on behalf of a given runtime/attachment, returning
+  the drained set and the undrainable remainder as machine-inspectable
+  evidence. Automatic teardown only fires at runtime death; a persistent
+  bridge serving request-scoped admissions never dies between them, so
+  the explicit call is the request-end mechanism, not a nicety.
+  Caller-discretionary: programs and hosts invoke it or do not.
+- **R6.3 Drain ≠ discharge — RULED (reconfirms §2.3, applied to R6.2).**
+  Canonical drains close; ambiguous-drain obligations are reported
+  undrained, never silently resolved. The verb's return contract is the
+  evidence surface — same shape as the driver record's failure classes.
+- **R6.4 Lifecycle policies share the mechanism — RULED (reconfirms
+  §6.4, applied).** Idle expiration, timers, and memory-pressure
+  eviction are policy triggers over the same drain semantics: policy
+  decides *when*, the verb defines *what*, and the evidence row looks
+  identical regardless of trigger.
+- **R6.5 Open obligations are a bridge query — RULED (new surface
+  owed).** "What obligations are open" is bridge introspection data —
+  activation refs, contract positions, legal dischargers, transition
+  history — computed like `affordances()`/`vocabulary()`, never authored.
+  Dissolves the kopium-side obligation census (`bench/obligation_graph.py`)
+  and the phantom-type declaration layer.
+- **R6.6 Mint-context provenance — RULED requirement (fills a §6.4
+  OPEN).** Activations must carry mint attribution fine enough to scope
+  "drained on behalf of runtime X" — per-mint runtime/attachment context,
+  not merely per-type provenance.
+- **R6.7 Possession dies with its runtime; data persists — RULED
+  (restates `KOPIUM_RUNTIME.md` permanence for Aburo).** Request-scoped
+  admissions drain at request end; agent sessions drain at session end.
+  Stores, captures, and transcript carry forward warm; live activations
+  do not. The lifetime unit is the minting runtime's lifetime.
+- **R6.8 Obligation carrier is the activation, not the string —
+  PROPOSED.** Mutating verbs take minted opaque refs rather than bare id
+  strings, making fabricated-id failures structurally impossible rather
+  than taught-against. Follows from R6.1 but the signature shape is
+  mechanism — awaiting confirmation.
+
+**Considered and rejected:** a per-scope static check that every minted
+obligation has ≥1 discharger. False invariant under §6.4 shared bridges —
+cross-runtime discharge is lawful by design, and custody's unit is the
+bridge, not the manifest. The runtime drain/teardown reporting of §2.3
+already covers the failure mode; a gate encoding the wrong invariant is
+worse than no gate.
+
 ## Receipts
 
 Evidence artifacts this document leans on, with paths:
