@@ -380,6 +380,11 @@ reopens a SPEC ruling. **RULED** entries are Lars's, made in the thread;
   per §6.4 — the obligation attaches to the activation, not the
   payload. Serialization format stays §6.4 OPEN; ref semantics are
   already RULED (bridge-lifetime-bound opaque authority token).
+  References are strongly typed — a ref carries its resource's nominal
+  base type, so verb signatures and dispatch validation can check type
+  agreement while contents stay opaque. Opacity is total except for the
+  type: an Aburo program can bind, pass, and serialize a ref, and
+  nothing else; every real operation on a ref is a bridge dispatch.
 
 **Considered and rejected:** a per-scope static check that every minted
 obligation has ≥1 discharger. False invariant under §6.4 shared bridges —
