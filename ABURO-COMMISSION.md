@@ -396,6 +396,19 @@ reopens a SPEC ruling. **RULED** entries are Lars's, made in the thread;
   violation (§2.3). This is the enforcement division: the bridge knows
   the full type; Aburo only ever sees the base type plus whatever the
   bridge chooses to report.
+- **R6.10 State correctness is use-site enforcement — bridge-side and
+  language-agnostic — RULED.** The obligation system's load-bearing
+  case is not leak/balance but forcing a reference into the correct
+  state at each use — the canonical example is database transaction
+  state machines (open/committed/rolled-back, verbs requiring specific
+  states). This is resource-bridge machinery serving every attached
+  runtime, not an Aburo feature: the bridge holds per-activation state,
+  checks verb-required states at dispatch, and returns the diagnostic.
+  Future Lua/Python attachments (§6.4) receive the same enforcement —
+  a verb's contract communicates incorrect use identically to any
+  runtime. Consequence for sizing: contract metadata must encode full
+  per-resource state machines (states, transitions, required-state per
+  arg), not merely mint/discharge pairs.
 
 **Considered and rejected:** a per-scope static check that every minted
 obligation has ≥1 discharger. False invariant under §6.4 shared bridges —
