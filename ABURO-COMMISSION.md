@@ -369,11 +369,17 @@ reopens a SPEC ruling. **RULED** entries are Lars's, made in the thread;
   admissions drain at request end; agent sessions drain at session end.
   Stores, captures, and transcript carry forward warm; live activations
   do not. The lifetime unit is the minting runtime's lifetime.
-- **R6.8 Obligation carrier is the activation, not the string —
-  PROPOSED.** Mutating verbs take minted opaque refs rather than bare id
-  strings, making fabricated-id failures structurally impossible rather
-  than taught-against. Follows from R6.1 but the signature shape is
-  mechanism — awaiting confirmation.
+- **R6.8 Obligation carrier is a first-class opaque reference —
+  RULED.** Custodied entities cross the language as opaque bridge
+  references: bindable via ordinary `: name` results, passable as verb
+  args, serializable as authority tokens — never spelled as strings,
+  never inspectable or fabricatable by program text. Refs were never
+  meant to be strings; the string-returning airline verbs are the
+  implementation gap this ruling closes. Payload data (reservation
+  fields and the like) remains plain immutable text crossing by value
+  per §6.4 — the obligation attaches to the activation, not the
+  payload. Serialization format stays §6.4 OPEN; ref semantics are
+  already RULED (bridge-lifetime-bound opaque authority token).
 
 **Considered and rejected:** a per-scope static check that every minted
 obligation has ≥1 discharger. False invariant under §6.4 shared bridges —
