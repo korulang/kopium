@@ -31,6 +31,15 @@ prompt examples bind (`open(...) | ok h |> append(handle: h, ...)`);
 absent from the agent's register (a handle is never something to ask for —
 it is something you were given).
 
+Evolved 2026-12: koru's issuance-identity migration (b323b35d9) made
+binding the only SPELLING, not just the only legal access — custody
+resolves arg text through the session env to a ref_id, so quoted
+handle_id strings are dead by construction and handles pass as rN-style
+binding names unquoted. The possession gate caught this the hard way:
+stress-distinct.k kept emitting `close(handle: "<id>")`, every real
+close refused, and the gate read POSSESSION BROKEN on a stale idiom —
+a reminder that a ruling is not real until the probes speak it.
+
 What would correct this: a measured replay showing opaque handles meaningfully
 hurt live task completion (models bind worse than they predicted), or a ruling
 that readability outranks the cheat-class kill. Until then: binding is the
