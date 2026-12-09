@@ -417,6 +417,55 @@ bridge, not the manifest. The runtime drain/teardown reporting of §2.3
 already covers the failure mode; a gate encoding the wrong invariant is
 worse than no gate.
 
+## 7. Exchange work orders — parallel lanes, 2026-12-08
+
+Everything above is ruled or measured; what remains is build. The driver
+surface is measured (`aburo/src/driver.k:840`): `driver:run` returns a
+fixed i64 evidence record — `receiptplainints` is the only payload
+channel, no string/JSON field exists, and driver.k carries zero bridge
+references. String results therefore cannot ride the driver record: they
+live in bridge-owned result memory behind opaque refs (SPEC §3.1) and
+return through a read surface (W2a), while the record stays numeric
+orchestration evidence.
+
+- **W1 — driver↔bridge capability seam (aburo; critical path).** Wire
+  resource-bridge-backed dispatch into `src/driver.k`: capability
+  contracts reach the Koru bridge, dispatch mints/returns custodied
+  activations, and bridge-reported failures land in the driver record's
+  evidence classes. `src/evaluator.k` already marks the seam
+  ("runtime/session and bridge supply them"). Design constraint: Aburo
+  binds results explicitly with `: name` — no auto-minted rN names
+  (SPEC §3.1 RULED) — so the seam maps bridge refs onto explicit
+  bindings, never Koru's session_bind rN machinery.
+  Acceptance: an Aburo program dispatches a bridge capability that
+  mints a custodied activation; wrong-state use surfaces as bridge
+  failure evidence in the record.
+- **W2 — bridge result surface + owed adds (koru; startable now).**
+  (a) read/query verb returning result payload text/JSON by opaque ref —
+  the airline string channel; (b) runtime-scoped discharge-all verb
+  (R6.2); (c) open-obligations query (R6.5); (d) mint-context provenance
+  on activations (R6.6); (e) per-resource contract state machines in
+  manifest metadata (R6.10). All Koru-side, parallel with W1.
+- **W3 — two-truths boundary (Lars ruling; PROPOSED below).**
+- **W4 — agent loop port (kopium; blocked on W1–W3).** `tau-agent.k`
+  keeps model I/O; the dispatch arm swaps `std/bridge:run` →
+  `aburo/driver:run`; airline obligations re-home as bridge contracts
+  (R6.1); `contract.k`/`vocabulary.k` gain string-payload coverage;
+  prompt renderer over the manifest; seed/guide port.
+- **W5 — warm-state persistence (koru+kopium; blocked on W1).** Bridge
+  custody survives across admissions per R6.7 — session = runtime;
+  plumbing, not design.
+
+**W3 PROPOSED — reconciliation lives in the capability body.** Bridge
+activation is custody truth; tau2 env is world truth. A mutating verb
+wraps its tau2 call and discharges the bridge activation only when tau2
+reports success — the body is the only place that sees both outcomes.
+Bridge-level reconciliation would need tau2-aware hooks inside the
+bridge: wrong layer, and it would make obligation honesty a bridge
+feature instead of contract declaration. The contract declares
+discharge-on-body-success; the body enforces it; the bridge audits the
+record.
+
 ## Receipts
 
 Evidence artifacts this document leans on, with paths:
